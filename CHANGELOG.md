@@ -45,8 +45,10 @@ All notable changes to this project will be documented in this file.
 - `/metrics?name[]=…` finds the pool, log queue and circuit breaker metrics. It returned nothing for them.
 - With several apps in one process, `/metrics` lists each database and thread pool once. Every app added another copy.
 - The plugin guide's example log filter works. It looked for the path in the message, which is `request.completed` for every request.
+- A `NaN` or infinite number in a log line is written as `null`. JSON has neither, so the line could not be parsed.
 
 ### Security
+- The library no longer uses `orjson`, and the `[fast-json]` and `[all]` extras no longer install it. Versions up to 3.13.0, the newest one, can write past their buffer when they encode lists ([CVE-2026-111186](https://osv.dev/vulnerability/CVE-2026-111186), [CVE-2026-120506](https://osv.dev/vulnerability/CVE-2026-120506)), and log lines can hold lists that a client sent. Upgrading doesn't uninstall it, so remove it yourself if nothing else needs it. If you had it installed, log lines now hold `datetime` objects with a space instead of a `T`, enum members as `Color.RED` instead of their value, and dataclasses as text; formatting a line takes about 4 µs longer.
 - The query string of a database URL, which can hold a password, as SQL Server's `odbc_connect` does, is no longer in the `engine` label of the pool metrics, the `db.pool_exhausted` warning or the `db_tracing.instrumented` line. Engines whose URLs are otherwise the same now share one series, which adds up their pools. Two engines with the same URL used to give two conflicting series.
 - Database and validation errors no longer put data into the logs. SQLAlchemy's bound parameters, the conflicting key or refused row in PostgreSQL errors, the duplicate value in MySQL and SQL Server errors, and the input that Pydantic or FastAPI's response validation rejected are masked in exception messages, stack traces and the library's OTLP exception attributes.
 - The startup lines about OTLP metric and log export leave out credentials in the endpoint's URL, as the one about traces already did.

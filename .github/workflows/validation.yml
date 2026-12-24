@@ -87,8 +87,6 @@ jobs:
           - python: "3.12"
           - python: "3.13"
           - python: "3.14"
-          - python: "3.14"
-            extra: ",fast-json"
           - python: "3.15"
     steps:
       - uses: actions/checkout@v7
@@ -105,7 +103,7 @@ jobs:
       - name: Install the wheel and selected dependencies
         env:
           RESOLUTION: ${{ matrix.resolution || 'highest' }}
-          EXTRAS: dev,prometheus,otel,otel-httpx,otel-requests,otel-sqlalchemy${{ matrix.extra }}
+          EXTRAS: dev,prometheus,otel,otel-httpx,otel-requests,otel-sqlalchemy
         run: |
           python -m pip install uv
           python - <<'PY'

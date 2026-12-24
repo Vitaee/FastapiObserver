@@ -6,12 +6,10 @@ import logging.config
 import sys
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from fastapiobserver import ObservabilitySettings, SecurityPolicy
-from fastapiobserver.logging import formatter as formatter_module
 from fastapiobserver.logging import LOG_SCHEMA_VERSION
 from fastapiobserver import __version__ as package_version
 from fastapiobserver.logging import StructuredJsonFormatter, flush_logging, shutdown_logging
@@ -268,32 +266,21 @@ def _logged_event_value(value: object) -> object:
     formatter = StructuredJsonFormatter(ObservabilitySettings(), security_policy=SecurityPolicy())
     record = logging.LogRecord("tests.logger", logging.INFO, __file__, 1, "order.paid", (), None)
     record.event = {"value": value}
-    return json.loads(formatter.format(record))["event"]["value"]
+    line = formatter.format(record)
+    return json.loads(line, parse_constant=pytest.fail)["event"]["value"]
 
 
 @pytest.mark.parametrize(
-    "value",
-    [Decimal("19.99"), {"a"}, b"abc", Path("/tmp/x"), 2**70],
-    ids=["decimal", "set", "bytes", "path", "big-int"],
+    ("value", "logged"),
+    [
+        (Decimal("19.99"), "19.99"),
+        ({"a"}, "{'a'}"),
+        (b"abc", "b'abc'"),
+        (Path("/tmp/x"), "/tmp/x"),
+        (2**70, 2**70),
+        ([1.5, float("nan"), float("-inf")], [1.5, None, None]),
+    ],
+    ids=["decimal", "set", "bytes", "path", "big-int", "nan"],
 )
-def test_orjson_writes_the_values_the_standard_library_writes(
-    value: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # orjson alone rejects these, which lost the line and counted as a sink failure.
-    pytest.importorskip("orjson")
-    with_orjson = _logged_event_value(value)
-
-    monkeypatch.setattr(formatter_module, "orjson", None)
-    assert with_orjson == _logged_event_value(value)
-
-
-def test_a_record_the_fast_encoder_rejects_is_still_written(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Runs without orjson installed: any encoder error falls back to the standard library.
-    def reject(payload: object, default: object = None) -> bytes:
-        raise TypeError("Integer exceeds 64-bit range")
-
-    monkeypatch.setattr(formatter_module, "orjson", SimpleNamespace(dumps=reject))
-
-    assert _logged_event_value(2**70) == 2**70
+def test_values_that_json_does_not_have_are_still_written(value: object, logged: object) -> None:
+    assert _logged_event_value(value) == logged

@@ -43,9 +43,9 @@ Issues = "https://github.com/Vitaee/FastapiObserver/issues"
 Funding = "https://buymeacoffee.com/FYbPCSu"
 
 [project.optional-dependencies]
-fast-json = [
-    "orjson>=3.11.7",
-]
+# Empty since 2.6.0, and kept so that installs which name it still work. It installed
+# orjson, which has unfixed vulnerabilities in the encoder (CVE-2026-111186, CVE-2026-120506).
+fast-json = []
 prometheus = [
     "prometheus-client>=0.24.1",
 ]
@@ -70,7 +70,6 @@ otel-sqlalchemy = [
     "sqlalchemy>=2.0,<2.1",
 ]
 all = [
-    "orjson>=3.11.7",
     "prometheus-client>=0.24.1",
     "loguru>=0.7.2",
     "opentelemetry-api>=1.45.1",
@@ -123,10 +122,6 @@ strict = true
 ignore_missing_imports = false
 # prometheus_client's multiprocess module has no annotations.
 untyped_calls_exclude = ["prometheus_client.multiprocess"]
-
-[[tool.mypy.overrides]]
-module = ["orjson", "orjson.*"]
-ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -15,15 +15,8 @@ from ..plugins import apply_log_enrichers
 from ..request_context import get_request_id, get_span_id, get_trace_id, get_user_context
 from ..security import SecurityPolicy, sanitize_record
 from ..security.redaction import redact_error_text
-from ..utils import lazy_import
 from .queueing import MAX_MESSAGE_CHARS
 from .volume import count_log_bytes
-
-orjson: Any
-try:
-    orjson = lazy_import("orjson")
-except ModuleNotFoundError:  # pragma: no cover
-    orjson = None
 
 LOG_SCHEMA_VERSION = "1.0.0"
 
@@ -125,15 +118,12 @@ def _as_dict(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _json_dumps(payload: dict[str, Any]) -> str:
-    if orjson is not None:
-        try:
-            return str(orjson.dumps(payload, default=str), "utf-8")
-        except TypeError:
-            # default= can't help with what orjson refuses outright, such as an
-            # integer past 64 bits. The standard library writes those, and a
-            # line that fails here is lost and counts against the sink.
-            pass
-    return json.dumps(payload, ensure_ascii=True, default=str)
+    try:
+        return json.dumps(payload, default=str, allow_nan=False)
+    except ValueError:
+        # JSON has no NaN or Infinity, and log stores reject a line that holds one.
+        line = json.dumps(payload, default=str)
+        return json.dumps(json.loads(line, parse_constant=lambda _: None))
 
 
 def _build_structured_error(
