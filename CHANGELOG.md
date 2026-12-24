@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-24
+
 ### Added
 - `OBS_LOG_EXCLUDE_PATHS` (`ObservabilitySettings.log_exclude_paths`): requests to these paths or route templates, such as `/health,/metrics`, write no `request.completed` line. A request that fails or takes `OBS_LOG_SLOW_REQUEST_MS` or longer still writes its line. It also applies with `configure_logging=False`.
 - `OBS_OTEL_METRICS_ENABLED=true` also exports the diagnostic counters, such as N+1 and slow queries, held connections and full pools. `fastapiobserver_db_n_plus_one_total` on `/metrics` is `fastapiobserver.db.n_plus_one` over OTLP, with the same labels. Prometheus turns it back into the first name by default, so the same queries and alerts match.
