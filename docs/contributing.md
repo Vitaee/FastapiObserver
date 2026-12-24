@@ -45,7 +45,7 @@ run the verifier with tracing enabled and disabled.
 |---|---|
 | SIGTERM with eight concurrent requests | Ordinary responses, streams and background work finish within four seconds with one terminal JSON record per request and no local request-log loss; Uvicorn's request grace is one second |
 | Request exceeding that grace | Cancellation is recorded, without a client-disconnect cause |
-| Collector unavailable | Ten requests finish within two seconds; process shutdown within four seconds with a 0.2-second OTLP transport timeout; all ten local terminal records survive in `both` mode |
+| Collector unavailable | Ten requests finish within two seconds; process shutdown within eight seconds, with traces, metrics and logs exported at the default timeouts; all ten local terminal records survive in `both` mode |
 | Blocked sink | A 50 ms drain/stop wait returns within 500 ms; 100 loopback requests keep p95 below 100 ms while queue drops are counted; active outputs stay open for retry |
 | Warm worker | After 300 warm-up and 1,000 further distinct-query requests, retained Python heap grows less than 8 MiB, Linux RSS less than 32 MiB, and thread count by at most two |
 | Worker replacement | Twelve sequential workers keep one bounded route series and accurate cumulative request/histogram counts |

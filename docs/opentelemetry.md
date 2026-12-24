@@ -49,13 +49,14 @@ Design details:
 - On FastAPI 0.142 and later, requests are traced by FastAPI's own OpenTelemetry support, with spans for dependency resolution, the endpoint and serialization. Older versions, or `FastAPI(telemetry={"tracing": False})`, use OpenTelemetry's FastAPI instrumentation. See [decision 0010](decisions/0010-trace-with-fastapis-own-opentelemetry.md).
 - A failed request's server span has `error.type` and an `ERROR` status. The exception message and stack trace stay in the redacted `request.failed` log line, which carries the same `trace_id`.
 - When OTLP log export is on, FastAPI's own error log export is turned off, so error logs reach the backend once, redacted.
+- Log records that an export causes, such as `urllib3`'s `DEBUG` lines or the warning about a failed export, are not exported, since each would cause the next. They stay in the local JSON logs, or go to stderr in `otlp` mode. The same goes for what your code logs inside OpenTelemetry's `suppress_instrumentation()`.
 - An `OTEL_*` variable whose value can't be used counts as unset and never stops the app; a [startup warning](configuration.md#startup-warnings) names it.
 - Reuses an externally configured tracer provider if one already exists.
 - Injects trace IDs into application logs for log-trace correlation.
 - Supports runtime sampling updates through the control plane.
 - Sends OTel logs in OTLP mode with the same sanitization policy.
 - Supports optional OTLP metrics export for unified OTel backends.
-- Flushes its providers when the app's lifespan ends, after the log queue has drained, and leaves them running for other apps in the process; the SDK's own `atexit` hook shuts them down at process exit.
+- Flushes its providers when the app's lifespan ends, after the log queue has drained, for at most 5 seconds in total, and leaves them running for other apps in the process; the SDK's own `atexit` hook shuts them down at process exit, which can take another 10 seconds while the Collector is unreachable.
 
 ### Application-owned logging and OpenTelemetry
 

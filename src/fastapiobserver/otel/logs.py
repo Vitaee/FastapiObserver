@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import Any, Callable
 
 from fastapi import FastAPI
@@ -38,15 +39,24 @@ class _SanitizingOTLPLogHandler(logging.Handler):
         delegate: logging.Handler,
         *,
         security_policy: SecurityPolicy,
+        only_output: bool = False,
     ) -> None:
         super().__init__(level=delegate.level)
         self._delegate = delegate
         self._security_policy = security_policy
+        self._only_output = only_output
         self._otel_context = import_otel_module("opentelemetry.context")
         self._otel_trace = import_otel_module("opentelemetry.trace")
+        import_otel_module("opentelemetry.instrumentation.utils")  # for TraceContextFilter
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            if getattr(record, "_otel_suppressed", False):
+                # An export caused this record. Exporting it would cause the next
+                # one, and a flush, which runs until nothing is left, wouldn't end.
+                if self._only_output:
+                    print(self.format(record), file=sys.stderr)
+                return
             sanitized_record = logging.makeLogRecord(record.__dict__.copy())
             _sanitize_record_custom_attributes(
                 sanitized_record,
@@ -177,6 +187,7 @@ def install_otel_logs(
     otel_handler = _SanitizingOTLPLogHandler(
         raw_handler,
         security_policy=policy,
+        only_output=otel_logs_settings.logs_mode == "otlp",
     )
     flush_on_app_shutdown(app, logger_provider)
     _LOGGER.info(

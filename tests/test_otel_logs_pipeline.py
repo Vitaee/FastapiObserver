@@ -136,7 +136,9 @@ def test_captured_bodies_are_redacted_in_json_and_otlp_logs(
         shutdown_logging()
 
 
-def _install_otlp_logs_app(monkeypatch: pytest.MonkeyPatch, app: FastAPI) -> Any:
+def _install_otlp_logs_app(
+    monkeypatch: pytest.MonkeyPatch, app: FastAPI, logs_mode: str = "otlp"
+) -> Any:
     in_memory = pytest.importorskip("opentelemetry.sdk._logs.export")
     import fastapiobserver.otel.logs as otel_logs_module
 
@@ -146,9 +148,33 @@ def _install_otlp_logs_app(monkeypatch: pytest.MonkeyPatch, app: FastAPI) -> Any
         app,
         ObservabilitySettings(app_name="test", service="svc", environment="test"),
         metrics_enabled=False,
-        otel_logs_settings=OTelLogsSettings(enabled=True, logs_mode="otlp"),
+        otel_logs_settings=OTelLogsSettings(enabled=True, logs_mode=logs_mode),
     )
     return exporter
+
+
+@pytest.mark.parametrize("logs_mode", ["otlp", "both"])
+def test_records_that_an_export_causes_stay_local(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], logs_mode: str
+) -> None:
+    utils = pytest.importorskip("opentelemetry.instrumentation.utils")
+    app = FastAPI()
+    exporter = _install_otlp_logs_app(monkeypatch, app, logs_mode)
+
+    with utils.suppress_instrumentation():  # as the SDK does while it exports
+        logging.getLogger("demo.exporter").info("export.sent")
+    logging.getLogger("demo").warning("app.warned")
+    run_lifespan(app)
+
+    exported = [json.loads(item.log_record.body) for item in exporter.get_finished_logs()]
+    messages = [row["message"] for row in exported if row["logger"].startswith("demo")]
+    assert messages == ["app.warned"]
+    # Without a local JSON log, the line would otherwise be lost.
+    output = capsys.readouterr()
+    lines = (output.err if logs_mode == "otlp" else output.out).splitlines()
+    assert [json.loads(line)["message"] for line in lines if "demo.exporter" in line] == [
+        "export.sent"
+    ]
 
 
 def test_otlp_logs_are_redacted_without_deprecated_or_root_handler(

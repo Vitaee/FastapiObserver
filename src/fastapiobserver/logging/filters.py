@@ -28,7 +28,8 @@ class RequestIdFilter(logging.Filter):
 
 
 class TraceContextFilter(logging.Filter):
-    """Attach OTel trace_id / span_id to every log record."""
+    """Attach OTel trace_id / span_id to every log record, and mark the records
+    that an export of telemetry causes."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         trace_id = get_trace_id()
@@ -51,6 +52,12 @@ class TraceContextFilter(logging.Filter):
                     exc_info=True,
                     extra={"_skip_enrichers": True},
                 )
+
+        # OpenTelemetry suppresses instrumentation while it exports. The OTLP handler
+        # runs on another thread, where that can't be seen anymore.
+        otel_utils = sys.modules.get("opentelemetry.instrumentation.utils")
+        if otel_utils is not None and not otel_utils.is_instrumentation_enabled():
+            record._otel_suppressed = True
 
         if trace_id:
             record.trace_id = trace_id

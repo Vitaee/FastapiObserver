@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import pytest
 from fastapi import FastAPI
 
+from fastapiobserver.otel import lifecycle
 from fastapiobserver.otel.lifecycle import flush_on_app_shutdown
 from tests.helpers import run_lifespan
 
@@ -49,3 +53,27 @@ def test_flush_on_app_shutdown_runs_after_custom_lifespan() -> None:
 
     run_lifespan(app)
     assert events == ["startup", "app-shutdown", "flush"]
+
+
+def test_a_provider_that_cannot_flush_delays_shutdown_only_until_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    released = threading.Event()
+
+    class StuckProvider:
+        def force_flush(self) -> None:
+            released.wait(30)
+
+    calls: list[str] = []
+    app = FastAPI()
+    flush_on_app_shutdown(app, StuckProvider())
+    flush_on_app_shutdown(app, _Provider(calls))
+    monkeypatch.setattr(lifecycle, "_FLUSH_TIMEOUT_SECONDS", 0.2)
+
+    started = time.monotonic()
+    run_lifespan(app)
+    released.set()
+
+    assert time.monotonic() - started < 2
+    assert calls == ["flush"]  # not held up by the one before it
+    assert "otel.provider.flush.timed_out" in caplog.messages
