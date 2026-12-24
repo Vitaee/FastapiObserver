@@ -63,7 +63,7 @@ class EventLoopWatchdog:
 
     def _watch(self) -> None:
         reported = False
-        while not self._stopped.wait(self._threshold / 2):
+        while not self._stopped.wait(self._threshold / 4):
             sent_at = self._sent_at
             if sent_at is None:
                 reported = False

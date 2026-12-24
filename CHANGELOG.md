@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Two ways in which a worker could stop answering for good. Python may run a garbage collection, and with it the cleanup of an unclosed SQLAlchemy session, at almost any moment. If the library was counting a call or a log line right then, the cleanup waited for a lock that its own thread held. The log queue had the same problem when a background task failed while lines were waiting.
+- One value that can't be turned into text no longer costs lines. Five in a row stopped all output to stdout for 30 seconds, errors included. Now the line is written without that value.
+- An error in one log output no longer ends all logging when the circuit breaker is off.
+- A line holds what `event` was when it was logged. If your code reused the dict for the next line, both lines got the second line's values.
+- Requests that a middleware added after `install_observability()` answers by itself get a log line, metrics and a request ID: CORS preflights, a `401` from an authentication middleware, or an exception in the middleware. The `504` of a timeout middleware is logged as a `504`, not as the `200` that the endpoint finished with later. Expect more lines and a higher count in `http_requests_total` if your app has such a middleware.
+- Hidden routes no longer switch off the metrics and traces of visible ones. A hidden `/{path:path}`, as single-page apps have, stopped all traces, and `GET /graphql` with `include_in_schema=False` stopped the telemetry of `POST /graphql`.
+- `/metrics` and the runtime control endpoint answer while all threads of the thread pool are busy, which is when you need them. A scrape used to wait for a free thread.
+- `db.connection_held_idle` no longer counts the time of a failed query as idle, for example one that waited for a lock until it timed out.
+- After `engine.dispose()`, a new engine's connections are timed again. They could be missing from `conn_held_ms` and from the held-connection warnings.
+- Worker processes forked while the parent was writing a log line can write theirs. If the parent's output was stuck at that moment, a worker stayed silent for good. Children started by `multiprocessing` no longer lose their last lines.
+- An endpoint that fails with an exception whose `str()` fails too is logged, instead of only the second error.
+- A `RequestValidationError` handler can be an object with an async `__call__()`. The response was a `500` instead of its `422`.
+- `FastAPI(telemetry={"exclude": ...})` stays in effect next to the library's own exclusions, and those apply behind `uvicorn --root-path`, to a control endpoint with a path of its own, and to FastAPI's own metrics when only `OBS_OTEL_METRICS_ENABLED` is on.
+- `OBS_BODY_CAPTURE_MEDIA_TYPES` ignores case and parameters such as `; charset=utf-8`. With either, no body was captured.
+- Files under a mount are counted under the mount's path instead of an unrelated route that also matches, and `/api/1/users` and `/api/2/users` are no longer merged into `/api/:id/users`.
+- If another library already registered `http_requests_total`, the error at startup says so and how to solve it.
+- Smaller ones: a file that the server sends by itself, as Granian does, completes the response; `websocket.rejected` has the status of the response that rejected it; `event_loop.blocked` misses fewer stalls just over the threshold.
+- The Loguru guide removes Loguru's own handler. Without that, every line was also written to stderr, unmasked.
+
+### Security
+- Fields of Pydantic models, dataclasses, named tuples and database rows in `event` are masked by name. They were logged as text, so `extra={"event": {"user": user}}` showed a password that would have been masked in a dict. These values, and sets, are now objects and lists in the log line instead of text.
+- With tracing on, only senders in `OBS_TRUSTED_CIDRS` can continue a trace. Anyone could choose the trace ID of their request, attach it to someone else's trace, or have every request sampled. If callers outside those networks should continue their traces, add their addresses. A proxy that connects over a Unix socket now counts as local, for request IDs too.
+- `event.validation_errors` and the `field` label of `fastapiobserver_http_validation_errors_total` no longer contain keys that the client chose, such as an email address used as a key. They show `<key>`. A client could also use up the 256 values of that label.
+- An exception logged as a value in `event` is masked like exception text elsewhere.
+
 ## [2.6.0] - 2026-12-24
 
 ### Added

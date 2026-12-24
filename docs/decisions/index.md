@@ -23,7 +23,7 @@ Each record says what was decided, the evidence for it and what it cost. Read th
 | [0017](0017-record-calls-against-their-start-owner.md) | Completed-call ownership | Capture ownership at start, invalidate weak handles at closure and share recording across native/manual/span sources. |
 | [0018](0018-additive-diagnostic-metadata.md) | Additive diagnostic metadata | Preserve existing counts while exposing native failures, coverage, sampling policy and scoped query budgets. |
 | [0019](0019-stream-timing-and-diagnostic-events.md) | Stream timing and diagnostic events | Measure successful ASGI sends and annotate existing server spans with bounded, safe diagnostic facts. |
-| [0020](0020-complete-failed-requests-outside-the-stack.md) | Complete failed requests outside the stack | An outer layer sees the response to an unhandled exception, so its request ID, log line and metrics match what the client got. Costs about 2 µs per request. |
+| [0020](0020-complete-failed-requests-outside-the-stack.md) | Complete failed requests outside the stack | An outer layer sees the response to an unhandled exception, and what other middleware answers by itself, so the request ID, log line and metrics match what the client got. Costs about 2 µs per request. |
 
 ## Writing a new record
 

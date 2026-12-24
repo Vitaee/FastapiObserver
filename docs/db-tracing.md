@@ -69,14 +69,17 @@ connection checkout time (`db.sqlalchemy.conn_held_ms`) is at least `10 × db.ms
 A session kept open through other work, such as a CPU-heavy step, a sleep or an
 LLM call through a client the library doesn't instrument, holds its connection
 out of the pool while the database does nothing. When a request held connections
-at least `10 × db.ms` and at least 100 ms longer than its queries ran, and no
-outbound HTTP call explains it, the request line's `event.diagnostics` gets
+at least 10 times as long as its queries ran, failed ones included, and at least 100 ms
+longer, and no outbound HTTP call explains it, the request line's `event.diagnostics` gets
 `"db.connection_held_idle"`, `fastapiobserver_db_connection_held_idle_total{route}`
 counts the request, and a warning is written once per `(method, route)`:
 
 ```json
 {"level": "WARNING", "message": "db.connection_held_idle", "event": {"method": "GET", "route": "/reports", "conn_held_ms": 2340, "db_ms": 12}}
 ```
+
+Only running a query counts as its time, not reading the rows. So streaming a large
+result from a server-side cursor can cause this warning too.
 
 Read what you need, close the session, then do the slow work; open a new session
 if you need to write afterwards.

@@ -5,6 +5,7 @@ from contextvars import copy_context
 import importlib
 import logging
 from pathlib import Path
+import queue
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,7 @@ from fastapiobserver.propagation import instrument_httpx_client
 from fastapiobserver.request_context import (
     RequestState, get_request_state, get_user_context, set_request_id, set_request_state,
 )
-from fastapiobserver.logging import flush_logging
+from fastapiobserver.logging import LogQueueTelemetry, OverflowPolicyQueueHandler, flush_logging
 from fastapiobserver import ObservabilitySettings
 from tests.helpers import capture_logs, subprocess_env
 
@@ -239,7 +240,11 @@ def test_stale_logging_and_tracing_callbacks_cannot_retain_closed_details(monkey
         state = get_request_state()
     # Model a callback which fetched the state before another thread closed it.
     monkeypatch.setattr(held, "get_request_state", lambda: state)
-    held_filter = HeldLogFilter(logging.NullHandler(), logging.INFO, logging.DEBUG)
+    queue_handler = OverflowPolicyQueueHandler(
+        queue.Queue(), overflow_policy="drop_oldest", block_timeout_seconds=1,
+        telemetry=LogQueueTelemetry(),
+    )
+    held_filter = HeldLogFilter(queue_handler, logging.INFO, logging.DEBUG)
     record = logging.LogRecord("application", logging.DEBUG, __file__, 0, "detail", (), None)
     held_filter.filter(record)
     assert state.held_logs is None

@@ -198,7 +198,7 @@ class BrokenSink(logging.Handler):
     def emit(self, record):
         entered.set()
         allow_failure.wait()
-        raise RuntimeError("sink failed")
+        raise SystemExit("sink failed")  # an Exception would not end the listener
 
 sink = BrokenSink()
 setup_logging(

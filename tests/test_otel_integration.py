@@ -204,6 +204,26 @@ def _on_metrics(names: Collection[str]) -> dict[tuple[str, tuple[tuple[str, str]
     }
 
 
+def test_excluded_paths_stay_out_of_fastapis_own_metrics_without_tracing() -> None:
+    pytest.importorskip("fastapi.telemetry")
+    reader = _metric_reader()
+    app = FastAPI()
+    for path in ("/health", "/orders"):
+        app.add_api_route(path, lambda: {})
+    install_observability(app, otel_metrics_settings=OTelMetricsSettings(enabled=True))
+    for path in ("/health", "/orders", "/metrics"):
+        TestClient(app).get(path)
+
+    routes = [
+        point.attributes["http.route"]
+        for scope in reader.get_metrics_data().resource_metrics[0].scope_metrics
+        for metric in scope.metrics
+        if metric.name == "http.server.request.duration"
+        for point in metric.data.data_points
+    ]
+    assert routes == ["/orders"]
+
+
 def test_library_metrics_have_the_same_names_over_otlp_and_on_metrics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -86,7 +86,7 @@ Notes:
 | `OBS_METRICS_ENABLED` | `false` | Enable metrics backend |
 | `OBS_METRICS_BACKEND` | `prometheus` | Registered backend name used by `install_observability()` |
 | `OBS_METRICS_PATH` | `/metrics` | Metrics endpoint path |
-| `OBS_METRICS_EXCLUDE_PATHS` | `/metrics,/health,/healthz,/docs,/openapi.json` | Skip request metrics for noisy endpoints. Comma-separated or a JSON array. Empty drops these defaults; the metrics path, FastAPI's docs routes and routes with `include_in_schema=False` are still skipped once the app starts |
+| `OBS_METRICS_EXCLUDE_PATHS` | `/metrics,/health,/healthz,/docs,/openapi.json` | Skip request metrics for noisy endpoints. Comma-separated or a JSON array. Empty drops these defaults; the metrics path, FastAPI's docs routes and routes with `include_in_schema=False` are still skipped once the app starts. A hidden route is counted if a visible one has the same path |
 | `OBS_METRICS_LATENCY_BUCKETS_SECONDS` | - | Your own buckets for the request latency histogram: their upper bounds in seconds, such as `0.1,0.5,1,5,15,30,60`. See [latency buckets](advanced.md#latency-buckets) |
 | `OBS_METRICS_EXEMPLARS_ENABLED` | `false` | Enable exemplars where supported |
 | `OBS_METRICS_FORMAT` | `negotiate` | `negotiate` lets `prometheus_client` pick from the `Accept` header; `openmetrics` or `prometheus` always serve that format. Responses are gzipped when the scraper accepts it |
@@ -124,7 +124,7 @@ The library's own switches:
 | Variable | Default | Description |
 |---|---|---|
 | `OBS_OTEL_ENABLED` | `false` | Enable tracing |
-| `OBS_OTEL_EXCLUDED_URLS` | auto-derived | Comma-separated regular expressions, in OpenTelemetry's format, for requests not to trace. Unset, the metrics path, `OBS_METRICS_EXCLUDE_PATHS`, the control endpoint, FastAPI's docs routes and routes with `include_in_schema=False` are excluded, each matched as a whole path. Setting this, or OpenTelemetry's `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`, replaces that list; entries are searched anywhere in the URL, so anchor them (`^/health$`). Empty traces everything |
+| `OBS_OTEL_EXCLUDED_URLS` | auto-derived | Comma-separated regular expressions, in OpenTelemetry's format, for requests not to trace. Unset, the metrics path, `OBS_METRICS_EXCLUDE_PATHS`, the control endpoint, FastAPI's docs routes and routes with `include_in_schema=False` are excluded, each matched as a whole path. A hidden route that also matches a visible one's path, as `/{path:path}` does, is traced. An `exclude` function in `FastAPI(telemetry=...)` applies as well. Setting this, or OpenTelemetry's `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`, replaces that list; entries are searched anywhere in the URL, so anchor them (`^/health$`). Empty traces everything |
 | `OBS_OTEL_LOGS_ENABLED` | `false` | Enable OTLP log export |
 | `OBS_OTEL_LOGS_MODE` | `local_json` | Where logs go with `OBS_OTEL_LOGS_ENABLED=true`: `both`, only `otlp`, or `local_json`, which exports nothing |
 | `OBS_OTEL_METRICS_ENABLED` | `false` | Enable OTLP metrics export |

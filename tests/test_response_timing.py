@@ -209,6 +209,21 @@ def test_empty_response_has_no_body_or_stream_timing(monkeypatch, caplog, method
     assert record.event["stream_duration_ms"] is None
 
 
+def test_a_file_that_the_server_sends_by_itself_completes_the_response(monkeypatch, caplog):
+    def app(clock, metrics):
+        async def serve(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            clock[0] = 2.0
+            await send({"type": "http.response.pathsend", "path": "/srv/report.pdf"})
+            clock[0] = 9.0  # background work
+        return serve
+
+    [observation], [record] = _run(app, monkeypatch, caplog)
+    assert observation["duration_seconds"] == 1.0
+    assert record.event["response_completed"] is True
+    assert record.event["duration_ms"] == 1000
+
+
 def test_timestamps_include_transport_backpressure(monkeypatch, caplog):
     def app(clock, metrics):
         async def serve(scope, receive, send):

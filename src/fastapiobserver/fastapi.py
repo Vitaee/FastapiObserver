@@ -14,7 +14,11 @@ from fastapi import FastAPI
 
 from .config import ObservabilitySettings, misspelled_env_vars, retired_env_vars
 from .db_queries import count_queries
-from .control_plane import RuntimeControlSettings, mount_control_plane
+from .control_plane import (
+    RuntimeControlSettings,
+    mount_control_plane,
+    mounted_control_paths,
+)
 from .logging import flush_logging, setup_logging
 from .gc_pauses import watch_gc
 from .loop_watchdog import EventLoopWatchdog
@@ -22,13 +26,12 @@ from .profiles import PROFILES, apply_profile_context, requested_profile
 from .metrics import (
     MetricsBackend,
     build_metrics_backend,
-    collapse_dynamic_segments,
     mount_backend_metrics_endpoint,
 )
 from .metrics.prometheus import copying_polled_metrics
 from .middleware.request_logging import (
     RequestLoggingMiddleware,
-    install_error_response_observer,
+    install_response_observer,
 )
 from .middleware.validation import install_validation_error_observer
 from .otel import (
@@ -39,7 +42,8 @@ from .otel import (
     install_otel_logs,
     install_otel_metrics,
 )
-from .otel.native import keep_native_logs_out
+from .otel.exclusions import build_excluded_urls_csv
+from .otel.native import exclude_natively, keep_native_logs_out
 from .otel.settings import invalid_otel_env_vars
 from .pools import watch_db_pool, watch_thread_pool
 from .propagation import install_request_id_propagation
@@ -51,7 +55,6 @@ from .utils import with_and_without_slash
 
 _LOGGER = logging.getLogger("fastapiobserver.fastapi")
 _REGISTERED_APPS: weakref.WeakSet[FastAPI] = weakref.WeakSet()
-_ROUTE_PARAM_PATTERN = re.compile(r"\{[^{}]+\}")
 
 
 @dataclass
@@ -134,15 +137,17 @@ def install_observability(
 
     # --- 4. OTel tracing and metrics ---
     if otel_settings and otel_settings.enabled:
-        install_otel(app, settings, otel_settings)
+        install_otel(app, settings, otel_settings, trusted_proxy_policy)
     # Before the database pools, which start their counters at zero.
     if otel_metrics_settings and otel_metrics_settings.enabled:
-        install_otel_metrics(
+        meter_provider = install_otel_metrics(
             settings,
             otel_metrics_settings,
             app=app,
             otel_settings=otel_settings,
         )
+        if meter_provider is not None:
+            exclude_natively(app, build_excluded_urls_csv(settings), trusted_proxy_policy)
 
     # --- 5. Database pools, tracing + SQLCommenter ---
     if db_engine is not None:
@@ -420,12 +425,11 @@ def _setup_request_middleware(
     metrics_backend: MetricsBackend,
     *, configure_logging: bool = True,
 ) -> None:
-    if (
-        security_policy.log_request_body or security_policy.log_response_body
-    ) and app.user_middleware:
+    if security_policy.log_response_body and app.user_middleware:
         _warn(
             "observability.body_capture.middleware_order",
-            "Body capture works best when observability middleware is the outermost middleware.",
+            "Response bodies are logged as this middleware leaves them, for example "
+            "compressed. Call install_observability() before you add it.",
             existing_middleware=[
                 getattr(middleware.cls, "__name__", str(middleware.cls))
                 for middleware in app.user_middleware
@@ -438,6 +442,7 @@ def _setup_request_middleware(
             return
 
     install_validation_error_observer(app)
+    observer = install_response_observer(app)
     app.add_middleware(
         RequestLoggingMiddleware,
         settings=settings,
@@ -445,45 +450,48 @@ def _setup_request_middleware(
         trusted_proxy_policy=trusted_proxy_policy,
         metrics_backend=metrics_backend,
         configure_logging=configure_logging,
+        observer=observer,
     )
-    install_error_response_observer(app)
 
 
 def _get_runtime_state(app: FastAPI) -> ObservabilityRuntimeState | None:
     return getattr(app.state, "_observability_state", None)
 
 def _auto_discover_excluded_routes(app: FastAPI, settings: ObservabilitySettings) -> None:
-    """Auto-discover routes like /docs, /openapi.json, or include_in_schema=False."""
-    # Build a set of paths to exclude
-    excluded = set(with_and_without_slash(settings.metrics_exclude_paths))
-    if settings.metrics_path:
-        excluded.update(_build_exclude_path_variants(settings.metrics_path))
-
+    """Exclude the routes with ``include_in_schema=False``, such as /docs, from metrics
+    and traces, except where that would exclude a visible route too.
+    """
+    hidden, visible = set[str](), set[str]()
     for route in iter_routes(app.routes):
-        path = getattr(route, "path", None)
-        if not path:
-            continue
-        # Exclude standard utility routes and hidden specs
-        if path in {"/docs", "/redoc", "/openapi.json"}:
-            excluded.update(_build_exclude_path_variants(path))
-        # Exclude implicitly hidden routes (if it has include_in_schema attr)
-        elif hasattr(route, "include_in_schema") and not route.include_in_schema:
-            excluded.update(_build_exclude_path_variants(path))
-            
+        if path := getattr(route, "path", None):
+            (visible if getattr(route, "include_in_schema", True) else hidden).add(path)
+    # A GraphQL endpoint, for example, can hide its GET route and show its POST route.
+    hidden -= visible
+    if settings.metrics_path:
+        hidden.add(settings.metrics_path)
+
+    excluded = set(with_and_without_slash(settings.metrics_exclude_paths))
     # Save into runtime state, do not mutate settings
     state = _get_runtime_state(app)
     if state:
-        state.excluded_urls = frozenset(excluded)
+        state.excluded_urls = frozenset(excluded | hidden)
 
     # Extend the trace exclusions too, unless they were set explicitly.
     try:
         from .otel.exclusions import (
+            path_pattern,
             update_otel_middleware_exclusions,
             uses_default_trace_exclusions,
         )
 
         if uses_default_trace_exclusions(settings):
-            update_otel_middleware_exclusions(app, excluded)
+            # Decided before routing, so a hidden /{path:path} would exclude everything.
+            untraced = {
+                path
+                for path in hidden
+                if not any(re.search(path_pattern(path), other) for other in visible)
+            }
+            update_otel_middleware_exclusions(app, untraced | mounted_control_paths(app))
     except ImportError:
         pass
     except Exception:
@@ -492,16 +500,6 @@ def _auto_discover_excluded_routes(app: FastAPI, settings: ObservabilitySettings
             exc_info=True,
             extra={"_skip_enrichers": True},
         )
-
-
-def _build_exclude_path_variants(path: str) -> set[str]:
-    template_normalized = _ROUTE_PARAM_PATTERN.sub(":id", path)
-    return {
-        path,
-        collapse_dynamic_segments(path),
-        template_normalized,
-        collapse_dynamic_segments(template_normalized),
-    }
 
 
 @asynccontextmanager

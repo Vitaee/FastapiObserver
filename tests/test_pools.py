@@ -11,7 +11,12 @@ import httpx2
 import pytest
 from sqlalchemy.engine import make_url
 
-from fastapiobserver import ObservabilitySettings, install_observability
+from fastapiobserver import (
+    ObservabilitySettings,
+    RuntimeControlSettings,
+    install_observability,
+)
+from fastapiobserver.db_queries import _checkout, count_queries
 from fastapiobserver import pools
 
 prometheus_client = pytest.importorskip("prometheus_client")
@@ -30,7 +35,10 @@ def _warnings(caplog: pytest.LogCaptureFixture, message: str) -> list[logging.Lo
     return [r for r in caplog.records if r.getMessage() == message]
 
 
-def test_requests_waiting_for_a_thread_are_reported(caplog: pytest.LogCaptureFixture) -> None:
+def test_requests_waiting_for_a_thread_are_reported(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OBSERVABILITY_CONTROL_TOKEN", "test-token")
     app = FastAPI()
     release = threading.Event()
 
@@ -43,7 +51,12 @@ def test_requests_waiting_for_a_thread_are_reported(caplog: pytest.LogCaptureFix
     async def ping() -> dict[str, str]:
         return {}
 
-    install_observability(app, ObservabilitySettings(), metrics_enabled=True)
+    install_observability(
+        app,
+        ObservabilitySettings(),
+        metrics_enabled=True,
+        runtime_control_settings=RuntimeControlSettings(enabled=True),
+    )
 
     async def main() -> str:
         async with app.router.lifespan_context(app):
@@ -54,7 +67,13 @@ def test_requests_waiting_for_a_thread_are_reported(caplog: pytest.LogCaptureFix
                 await asyncio.sleep(0.1)  # one call holds the only thread, one waits
                 await client.get("/ping")  # starts while the pool is full
                 await client.get("/ping")  # within a minute: no second warning
-                metrics = prometheus_client.generate_latest().decode()
+                async with asyncio.timeout(3):  # both answer without a free thread in the pool
+                    metrics = (await client.get("/metrics")).text
+                    control = await client.get(
+                        "/_observability/control", headers={"authorization": "Bearer test-token"}
+                    )
+                assert control.status_code == 200
+                assert not any(task.done() for task in blocked)
                 release.set()
                 await asyncio.gather(*blocked)
         return metrics
@@ -69,7 +88,7 @@ def test_requests_waiting_for_a_thread_are_reported(caplog: pytest.LogCaptureFix
     assert "fastapiobserver_threadpool_limit 1.0" in metrics
     assert "fastapiobserver_threadpool_waiting 1.0" in metrics
     # One warning a minute; the counter has each request that started while full.
-    assert _counted("fastapiobserver_threadpool_saturated_total") - counted == 2
+    assert _counted("fastapiobserver_threadpool_saturated_total") - counted == 4
 
 
 class _QueuePool:
@@ -144,3 +163,16 @@ def test_threadpool_gauges_wait_for_an_app_to_start(monkeypatch: pytest.MonkeyPa
 
     assert pools.thread_pool_usage() is None
     assert "fastapiobserver_threadpool_busy" not in prometheus_client.generate_latest().decode()
+
+
+def test_every_pool_is_timed_once_after_engines_are_disposed() -> None:
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+    engines = []
+    for _ in range(20):  # a new pool can get the address of one that dispose() replaced
+        engine = sqlalchemy.create_engine("sqlite://")
+        engines.append(engine)
+        count_queries(engine)
+        assert list(engine.pool.dispatch.checkout) == [_checkout]
+        engine.dispose()
+        count_queries(engine)
+        assert list(engine.pool.dispatch.checkout) == [_checkout]

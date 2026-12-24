@@ -13,6 +13,7 @@ from fastapiobserver import (
     ObservabilitySettings,
     OTelLogsSettings,
     OTelSettings,
+    RuntimeControlSettings,
     install_observability,
 )
 from fastapiobserver.logging import shutdown_logging
@@ -63,6 +64,40 @@ def test_requests_are_traced_by_fastapi_itself(span_exporter: Any) -> None:
     assert completed["span_id"] == f"{span.context.span_id:016x}"
 
 
+def test_hidden_routes_leave_the_traces_of_visible_ones_alone(
+    monkeypatch: pytest.MonkeyPatch, span_exporter: Any
+) -> None:
+    monkeypatch.setenv("OBSERVABILITY_CONTROL_TOKEN", "test-token")
+    app = FastAPI()
+
+    @app.get("/graphql", include_in_schema=False)
+    def graphql_ide() -> None: ...
+
+    @app.post("/graphql")
+    def graphql() -> None: ...
+
+    @app.get("/hidden", include_in_schema=False)
+    def hidden() -> None: ...
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def single_page_app(path: str) -> None: ...
+
+    control = RuntimeControlSettings(enabled=True, path="/ops/control")
+    install_observability(
+        app,
+        ObservabilitySettings(),
+        otel_settings=OTelSettings(enabled=True),
+        runtime_control_settings=control,
+    )
+    with TestClient(app) as client:
+        client.post("/graphql")
+        client.get("/hidden")
+        client.get("/ops/control")
+    shutdown_logging()
+
+    assert [span.name for span in _server_spans(span_exporter)] == ["POST /graphql"]
+
+
 def test_instrumentation_traces_when_fastapi_tracing_is_off(span_exporter: Any) -> None:
     app = FastAPI(telemetry={"tracing": False})  # as on FastAPI before 0.142
 
@@ -76,6 +111,47 @@ def test_instrumentation_traces_when_fastapi_tracing_is_off(span_exporter: Any) 
 
     [span] = _server_spans(span_exporter)
     assert span.instrumentation_scope.name == "opentelemetry.instrumentation.fastapi"
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_only_trusted_senders_can_continue_a_trace(span_exporter: Any, native: bool) -> None:
+    app = FastAPI(telemetry={"tracing": native})
+
+    @app.get("/orders")
+    def orders() -> dict[str, str]:
+        return {}
+
+    install_observability(
+        app,
+        ObservabilitySettings(),
+        otel_settings=OTelSettings(enabled=True, trace_sampling_ratio=0.0),
+    )
+    for sender, trace_id in (("8.8.8.8", "a" * 32), ("10.0.0.7", "c" * 32)):
+        TestClient(app, client=(sender, 4242)).get(
+            "/orders", headers={"traceparent": f"00-{trace_id}-{'b' * 16}-01"}
+        )
+    shutdown_logging()
+
+    # Without a sampled parent, nothing is recorded at a ratio of 0.
+    [span] = _server_spans(span_exporter)
+    assert f"{span.context.trace_id:032x}" == "c" * 32
+
+
+def test_the_exclusions_of_the_application_still_apply(span_exporter: Any) -> None:
+    app = FastAPI(telemetry={"exclude": lambda scope: scope["path"].startswith("/internal/")})
+
+    @app.get("/{path:path}")
+    def anything(path: str) -> dict[str, str]:
+        return {}
+
+    install_observability(app, ObservabilitySettings(), otel_settings=OTelSettings(enabled=True))
+    for path in ("/internal/jobs", "/healthz", "/orders"):
+        TestClient(app).get(path)
+    TestClient(app, root_path="/api").get("/api/healthz")  # as with `uvicorn --root-path /api`
+    shutdown_logging()
+
+    [span] = _server_spans(span_exporter)
+    assert span.attributes["url.path"] == "/orders"
 
 
 @pytest.mark.parametrize("tracing", [False, True])

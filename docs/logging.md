@@ -62,13 +62,21 @@ Request middleware emits one primary event per HTTP request or WebSocket session
 
 Standard request event fields include:
 - `method`, `path`, `status_code`, `client_ip`, `error_type`, and OTel aliases (`http.request.method`, `url.path`, `http.response.status_code`)
-- `http.route`: the matched route template, omitted when no route matched
+- `http.route`: the matched route template, omitted when no route matched, or when a middleware answered before routing
 - `duration_ms` and `app_duration_ms`
 - `response_start_ms`, `first_body_ms`, `stream_duration_ms`, and `response_bytes` (total response body bytes sent). See [route and timing](request-diagnostics.md#route-and-timing)
 - `response_completed`, `cancelled`, `client_disconnected`, `after_disconnect_ms` and `after_disconnect_calls`. See [client disconnects](servers.md#client-disconnects-and-shutdown)
 - `diagnostics` and, on `422` responses, `validation_errors`. See [per-request diagnostics](request-diagnostics.md#per-request-diagnostics-and-422-validation-errors)
 - `observation` and `log_sampling`: see [observation coverage](request-diagnostics.md#observation-coverage) and [sampling policy](request-diagnostics.md#sampling-policy-and-delivery)
 - `db` and `http`: count and total duration of completed database queries and outbound HTTP calls. See [database tracing](db-tracing.md#query-count-and-time-on-the-request-line) and [HTTP diagnostics](opentelemetry.md#outbound-http-diagnostics).
+
+A request that a middleware answers by itself, such as a CORS preflight, a `401` or a `504`,
+gets its line, metrics and request ID too, wherever that middleware was added. If a middleware
+added after `install_observability()` replaces a finished response, for example a `404` with
+a page of its own, the line describes the original one. Add such a middleware first.
+
+Install the library on the outermost app only. A mounted app with an installation of its own
+logs and counts each of its requests a second time.
 
 ### What the durations mean
 
@@ -136,7 +144,7 @@ A synchronous call inside `async def` (`requests.get`, `time.sleep`, sync DB dri
 OBS_LOOP_BLOCK_THRESHOLD_MS=200
 ```
 
-When the loop stalls past the threshold, the watchdog thread logs one warning per block with the offending call stack and tags in-flight requests with `"event_loop.blocked"` in their `diagnostics` array:
+When the loop stalls past the threshold, the watchdog thread logs one warning per block with the offending call stack and tags in-flight requests with `"event_loop.blocked"` in their `diagnostics` array. It checks four times per threshold, so a stall less than a quarter over it can go unnoticed:
 
 ```json
 {"level": "WARNING", "logger": "fastapiobserver.event_loop", "message": "event_loop.blocked", "event": {"blocked_ms": 212, "stack": "...  File \"/app/orders.py\", line 41, in get_order\n    rates = requests.get(RATES_URL).json()\n"}}
@@ -189,6 +197,8 @@ Exception payloads include `error.fingerprint` (a 128-bit digest of the exceptio
 
 ## Output, Queue, and Shutdown Behavior
 
+- A line holds what `event` was when you logged it, also if your code changes that dict, or a dict or list in it, afterwards. An object of your own in it is read a moment later, when the line is written.
+- A value that can't be logged doesn't cost the line. One whose `str()` fails becomes `<unprintable Order object>`, arguments that don't fit the message are left out of it with `[arguments not formatted: TypeError]`, and if an enricher or `event` itself fails, the line has `"event": {"log_format_error": "<ExceptionType>"}` instead.
 - JSON logs go to `stdout`. `OBS_LOG_DIR` also writes them to a rotating `app.log` there, which worker processes can share, except on Windows. For OTLP, set `OBS_OTEL_LOGS_ENABLED=true` and `OBS_OTEL_LOGS_MODE` to `both`, or to `otlp` to drop the local logs.
 - Uvicorn logs route through the same queue, and duplicate `uvicorn.access` lines are suppressed automatically.
 - HTTPX's `INFO` line for each call is off, because [its URL can hold a key](security.md#what-redaction-covers). `logging.getLogger("httpx").setLevel(logging.INFO)` turns it on.

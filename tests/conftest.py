@@ -7,6 +7,7 @@ from contextlib import suppress
 
 import pytest
 
+from fastapiobserver import pools
 from fastapiobserver.plugins import clear_plugins
 from fastapiobserver.logging import shutdown_logging
 from fastapiobserver.request_context import (
@@ -46,6 +47,8 @@ def reset_global_state() -> typing.Generator[None, None, None]:
     # Managed queues hold captured streams and SDK handlers from this test.
     # Stop them before another test can reuse those outputs or reset providers.
     shutdown_logging()
+    # An engine that is not garbage collected yet would be added to a later test's pools.
+    pools._db_pools.clear()
     if textmap is not None:
         importlib.import_module("opentelemetry.propagate").set_global_textmap(textmap)
     clear_plugins()

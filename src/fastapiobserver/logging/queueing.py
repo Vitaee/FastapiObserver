@@ -7,10 +7,12 @@ import queue
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from ..config import LogQueueOverflowPolicy
+from ..utils import safe_str
 from .circuit_breaker import _report_logging_failure
 
 _LOGGER = logging.getLogger("fastapiobserver.logging")
@@ -18,6 +20,14 @@ _DROP_WARNING_INTERVAL_SECONDS = 60.0
 # ponytail: caps the message text only. An object passed in `extra`, or as a
 # non-str argument, is not measured and stays referenced until its record is written.
 MAX_MESSAGE_CHARS = 32 * 1024
+
+
+def format_message(record: logging.LogRecord) -> str:
+    """The record's message, or its unformatted text if the arguments don't fit it."""
+    try:
+        return record.getMessage()
+    except Exception as error:
+        return f"{safe_str(record.msg)} [arguments not formatted: {type(error).__name__}]"
 
 
 def cap_message(record: logging.LogRecord) -> logging.LogRecord:
@@ -32,7 +42,7 @@ def cap_message(record: logging.LogRecord) -> logging.LogRecord:
     size += sum(len(arg) for arg in args if isinstance(arg, (str, bytes)))
     if size <= MAX_MESSAGE_CHARS:
         return record
-    message = record.getMessage()
+    message = format_message(record)
     if len(message) > MAX_MESSAGE_CHARS:
         # Leave room for the note, so a capped message fits on a second pass.
         keep = MAX_MESSAGE_CHARS - 40
@@ -41,6 +51,22 @@ def cap_message(record: logging.LogRecord) -> logging.LogRecord:
     record.msg = record.message = message
     record.args = None
     return record
+
+
+class ReentrantQueue(queue.Queue[logging.LogRecord]):
+    """A queue that a thread can use while it is already inside one of its methods.
+
+    Garbage collection and signal handlers interrupt a thread anywhere, and may log:
+    asyncio does for a failed task that nobody awaited. With the plain lock of
+    ``queue.Queue``, that thread would then wait for itself, and freeze the app.
+    """
+
+    def __init__(self, maxsize: int = 0) -> None:
+        super().__init__(maxsize)
+        self.mutex = threading.RLock()  # type: ignore[assignment]
+        self.not_empty = threading.Condition(self.mutex)
+        self.not_full = threading.Condition(self.mutex)
+        self.all_tasks_done = threading.Condition(self.mutex)
 
 
 @dataclass(frozen=True)
@@ -73,7 +99,7 @@ class LogQueueTelemetry:
     """Thread-safe in-memory counters for queue pressure visibility."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # reentrant for the same reason as ReentrantQueue
         self.reset(
             log_queue=None,
             queue_capacity=0,
@@ -163,6 +189,40 @@ class _FlushRecord(logging.LogRecord):
         self.succeeded = True
 
 
+def _drop_oldest(log_queue: queue.Queue[logging.LogRecord]) -> bool:
+    """Remove the oldest log record, but not a marker that a flush or a stop waits for."""
+    with log_queue.mutex:
+        for index, record in enumerate(log_queue.queue):
+            if record is not None and not isinstance(record, _FlushRecord):
+                del log_queue.queue[index]
+                break
+        else:
+            return False
+    log_queue.task_done()  # dropped counts as done, or flush_logging() waits for it
+    return True
+
+
+_COPIED_TYPES = frozenset({dict, list})
+
+
+def _copy_container(value: Any, copies: dict[int, Any]) -> Any:
+    """A dict or list with those inside it copied too, each once, even if it holds itself."""
+    copied = copies.get(id(value))
+    if copied is None:
+        copies[id(value)] = copied = type(value)()
+        if type(value) is dict:
+            copied.update({
+                key: _copy_container(item, copies) if type(item) in _COPIED_TYPES else item
+                for key, item in value.items()
+            })
+        else:
+            copied.extend([
+                _copy_container(item, copies) if type(item) in _COPIED_TYPES else item
+                for item in value
+            ])
+    return copied
+
+
 class DrainingQueueListener(logging.handlers.QueueListener):
     """Serialize sink I/O, including flushes, with deadlines on callers' waits.
 
@@ -180,8 +240,28 @@ class DrainingQueueListener(logging.handlers.QueueListener):
     ) -> None:
         super().__init__(queue_handler.queue, *outputs, respect_handler_level=True)
         self.queue_handler = queue_handler
+        self._writing = threading.RLock()
+        self.stuck_at_fork = False
+
+    def pause_for_fork(self) -> None:
+        """Wait until the current record is written, and keep the next ones waiting.
+
+        A child gets the outputs as they are at the fork. In the middle of a write that
+        includes the stream's lock, which nothing in the child would release, so the child
+        could never write a line. An output that is stuck delays the fork by a second at
+        most. The child then needs streams of its own.
+        """
+        self.stuck_at_fork = not self._writing.acquire(timeout=1.0)
+
+    def resume_after_fork(self) -> None:
+        with suppress(RuntimeError):  # pause_for_fork() gave up waiting
+            self._writing.release()
 
     def handle(self, record: logging.LogRecord) -> None:
+        with self._writing:
+            self._handle(record)
+
+    def _handle(self, record: logging.LogRecord) -> None:
         if isinstance(record, _FlushRecord):
             try:
                 self._warn_of_drops()
@@ -193,9 +273,19 @@ class DrainingQueueListener(logging.handlers.QueueListener):
             finally:
                 record.done.set()
         else:
-            super().handle(record)
+            self._write(record)
             if time.monotonic() >= self._next_drop_warning:
                 self._warn_of_drops()
+
+    def _write(self, record: logging.LogRecord) -> None:
+        for handler in self.handlers:
+            if record.levelno >= handler.level:
+                try:
+                    handler.handle(record)
+                except Exception:
+                    # Without the circuit breaker, this would end the listener thread, and
+                    # with it all logging.
+                    _report_logging_failure(type(handler).__name__)
 
     def _warn_of_drops(self) -> None:
         """Write how many records were dropped since the last such warning.
@@ -220,7 +310,7 @@ class DrainingQueueListener(logging.handlers.QueueListener):
             extra={"event": event, "_skip_enrichers": True},
         )
         if self.queue_handler.filter(warning):
-            super().handle(warning)
+            self._write(warning)
 
     def flush(self, timeout_seconds: float) -> bool:
         deadline = time.monotonic() + max(0.0, timeout_seconds)
@@ -271,6 +361,15 @@ class OverflowPolicyQueueHandler(logging.handlers.QueueHandler):
         self.telemetry = telemetry
         self._accepting = True
 
+    def handle(self, record: logging.LogRecord) -> bool | logging.LogRecord:  # type: ignore[override]
+        # The base class holds the handler's lock while it queues the record. A thread that
+        # waits for room under the "block" policy would then hold up every other one, and
+        # their timeouts would add up.
+        passed = self.filter(record)
+        if passed:
+            self.emit(passed if isinstance(passed, logging.LogRecord) else record)
+        return passed
+
     def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802
         self.telemetry.record_drop_newest()
         _report_logging_failure("queue")
@@ -278,12 +377,17 @@ class OverflowPolicyQueueHandler(logging.handlers.QueueHandler):
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         # The stdlib version formats the record here and drops exc_info, which
         # loses the structured `error` field. The queue stays in-process, so keep
-        # exc_info and leave formatting to the listener thread.
+        # exc_info and leave formatting to the listener thread. By then, the
+        # application may have changed the arguments and the event.
         record = cap_message(record)
+        event = getattr(record, "event", None)
+        if type(event) in _COPIED_TYPES:
+            with suppress(RuntimeError):  # too deep, or changed by another thread meanwhile
+                record.event = _copy_container(event, {})
         if not record.args and isinstance(record.msg, str):
             return record  # nothing to freeze, so no copy (about 1 us a line)
         record = copy.copy(record)
-        record.message = record.getMessage()
+        record.message = format_message(record)
         record.msg = record.message
         record.args = None
         return record
@@ -308,10 +412,9 @@ class OverflowPolicyQueueHandler(logging.handlers.QueueHandler):
             if self.overflow_policy == "drop_oldest":
                 self._drop_oldest_then_enqueue(record)
                 return
-
-            self._block_then_enqueue(record)
         finally:
             self.release()
+        self._block_then_enqueue(record)
 
     def stop_accepting(self) -> None:
         """Refuse records from now on; this library's teardown calls it before
@@ -329,16 +432,10 @@ class OverflowPolicyQueueHandler(logging.handlers.QueueHandler):
             self.release()
 
     def _drop_oldest_then_enqueue(self, record: logging.LogRecord) -> None:
-        log_queue = cast(queue.Queue[logging.LogRecord], self.queue)
-        try:
-            log_queue.get_nowait()
-            log_queue.task_done()  # dropped counts as done, or flush_logging() waits for it
+        if _drop_oldest(cast(queue.Queue[logging.LogRecord], self.queue)):
             self.telemetry.record_drop_oldest()
-        except queue.Empty:
-            pass
-
         try:
-            log_queue.put_nowait(record)
+            self.queue.put_nowait(record)
             self.telemetry.record_enqueued()
         except queue.Full:
             # Another producer can win the free slot; newest record is dropped.

@@ -108,7 +108,7 @@ Keep Granian's access log off (`--no-access-log`, the default); `request.complet
 `request.client_disconnected` means the application received `http.disconnect`
 before the response finished. `event.after_disconnect_ms` measures how long it
 continued afterward, and `event.after_disconnect_calls` (`{"db": N, "http": M}`)
-counts the queries and outbound calls it started after the client left. The
+counts the queries and outbound calls that ended after the client left. The
 middleware only observes the application's own reads; it adds no body reader.
 If the application never reads after the client leaves, the disconnect may
 remain unobserved. A disconnect received after completion is not an abandoned

@@ -58,6 +58,7 @@ class _SanitizingOTLPLogHandler(logging.Handler):
                     print(self.format(record), file=sys.stderr)
                 return
             sanitized_record = logging.makeLogRecord(record.__dict__.copy())
+            span_context = sanitized_record.__dict__.pop("_otel_span_context", None)
             _sanitize_record_custom_attributes(
                 sanitized_record,
                 self._security_policy,
@@ -72,7 +73,6 @@ class _SanitizingOTLPLogHandler(logging.Handler):
             # Records are exported on the queue's listener thread, where no span
             # is current, so OpenTelemetry would give them no trace. Make the
             # span the record was created in current while it's exported.
-            span_context = sanitized_record.__dict__.pop("_otel_span_context", None)
             if span_context is None:
                 self._delegate.emit(sanitized_record)
                 return
@@ -235,7 +235,7 @@ def _sanitize_record_custom_attributes(
     custom_attributes = {
         key: value
         for key, value in record.__dict__.items()
-        if key not in _STANDARD_LOG_RECORD_ATTRS and not key.startswith("_")
+        if key not in _STANDARD_LOG_RECORD_ATTRS
     }
     if not custom_attributes:
         return

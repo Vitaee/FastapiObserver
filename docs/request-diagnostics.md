@@ -35,7 +35,7 @@ log record:
 | `db.slow_query` | One SQL statement took at least `OBS_SLOW_QUERY_MS` (default `1000 ms`) |
 | `http.n_plus_one` | Outbound HTTP calls to the same method, host and path (with numeric, UUID and long hex path segments collapsed) ran `>= 10` times in the request. The warning names the method and host only, since a path can hold a secret |
 | `db.connection_held_during_http` | A SQLAlchemy connection stayed checked out across an outbound HTTP call and was held `>= 10 × db.ms` (or remained checked out at request end) |
-| `db.connection_held_idle` | Without an outbound HTTP call, SQLAlchemy connections were held `>= 10 × db.ms` and `>= 100 ms` longer than the queries ran |
+| `db.connection_held_idle` | Without an outbound HTTP call, SQLAlchemy connections were held `>= 10` times as long as the queries ran, failed ones included, and `>= 100 ms` longer |
 | `db.pool_exhausted` | Request started while a watched SQLAlchemy `QueuePool` was at full capacity |
 | `threadpool.saturated` | Request started while AnyIO's worker thread pool had `0` free tokens and calls were waiting for one |
 | `event_loop.blocked` | The event-loop watchdog detected a stall while this request was in flight |
@@ -47,9 +47,9 @@ whole connection lifetime. One query per message is not reported, however long
 the session lasts; ten for one message is.
 
 On `422 Unprocessable Entity` responses, `event.validation_errors` captures up to
-16 failed field locations and error types (`[{"loc": "body.items.0.price", "type": "greater_than"}]`,
-never raw input values), and increments `fastapiobserver_http_validation_errors_total{route, field}`
-with list indices normalized to `[]` (`body.items.[].price`).
+16 failed field locations and error types (`[{"loc": "body.items[0].price", "type": "greater_than"}]`,
+never raw input values, and `<key>` in place of a name that your endpoint doesn't declare, such as a key of a `dict[str, int]`), and increments `fastapiobserver_http_validation_errors_total{route, field}`
+with list indices normalized to `[]` (`body.items[].price`).
 
 When a request also has a recording OpenTelemetry **server** span, `fastapiobserver.db.n_plus_one`,
 `fastapiobserver.threadpool.saturated`, and `fastapiobserver.db.pool_exhausted` are attached as span

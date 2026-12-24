@@ -72,7 +72,7 @@ These diagrams show the default logging pipeline. For `configure_logging=False`,
 3. Metrics backend and `/metrics` endpoint when metrics are enabled.
 4. OTel tracing setup when OTel is enabled.
 5. Optional OTel metrics setup, and OTel logs when enabled with library-owned logging.
-6. Request logging middleware with correlation, body-capture controls and context cleanup, and an outer layer that completes a request whose error response is sent outside it ([decision 0020](decisions/0020-complete-failed-requests-outside-the-stack.md)).
+6. Request logging middleware with correlation, body-capture controls and context cleanup, and an outer layer that completes a request that something outside it answers ([decision 0020](decisions/0020-complete-failed-requests-outside-the-stack.md)).
 7. Runtime control endpoint when runtime control is enabled.
 8. A lifespan hook that runs diagnostic watchers, discovers routes to leave out of [metrics](configuration.md#metrics) and traces, and flushes library-managed logging and the OTel providers it uses when the app stops.
 
@@ -165,7 +165,7 @@ flowchart TB
 - **Holding is off by default.** It's on only with `OBS_LOG_LEVEL_ON_ERROR` set, or `OBS_LOG_SAMPLE_RATE` below 1. Sampling does not hold `WARNING` and higher records; error-verbosity retention can hold them if they are below `OBS_LOG_LEVEL`.
 - **Default writes do not wait for sink I/O.** Formatting, redaction and writing happen on the listener thread. The default overflow policy drops records when the queue is full; choosing `block` can stall the calling thread up to its configured timeout. Application-owned logging follows its own handler behavior.
 - **Overload is counted, not hidden.** A `log_queue.dropped` warning says how many records a full queue dropped. The [metrics](advanced.md#log-pipeline) show the queue's size, enqueued, dropped and blocked records, each sink's circuit-breaker state, and log bytes per route.
-- **After a fork**, as in gunicorn with `--preload`, the child process gets a new queue, new locks and a new listener thread. It doesn't touch anything the parent's threads could have been holding.
+- **After a fork**, as in gunicorn with `--preload`, the child process gets a new queue, new locks and a new listener thread. The parent's listener pauses for the fork, for at most a second, so that the child doesn't inherit an output in the middle of a write. If it can't pause because the output is stuck, the child opens stdout and stderr again. A `multiprocessing` child writes its last lines before it ends.
 - **When the app stops**, its lifespan waits for the queue to be written and flushes the outputs, but leaves logging running: other apps in the process share it, and a reused TestClient starts the app again. `atexit` stops the listener when the process exits.
 
 ## Diagnosing "slow, but CPU is low"

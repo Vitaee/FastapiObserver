@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import dataclasses
+import enum
 import json
 import logging
+from collections import deque, namedtuple
 from typing import Any
 from urllib.parse import parse_qsl
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
 from fastapiobserver import (
     ObservabilitySettings,
@@ -46,6 +49,115 @@ def test_sanitize_event_masks_default_sensitive_fields() -> None:
     assert sanitized["headers"]["authorization"] == "***"
     assert sanitized["headers"]["x-request-id"] == "req-1"
     assert sanitized["nested"]["client_secret"] == "***"
+
+
+class LoginModel(BaseModel):
+    user: str = "ada"
+    password: str = "S3CRET"
+    note: str = Field("S3CRET", repr=False)
+
+
+@dataclasses.dataclass
+class LoginDataclass:
+    user: str = "ada"
+    password: str = "S3CRET"
+    note: str = dataclasses.field(default="S3CRET", repr=False)
+
+
+@dataclasses.dataclass(slots=True)
+class SlottedLogin:
+    user: str = "ada"
+    password: str = "S3CRET"
+
+
+class FieldName(str, enum.Enum):
+    USER = "user"
+    PASSWORD = "password"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        LoginModel(),
+        LoginDataclass(),
+        SlottedLogin(),
+        namedtuple("LoginTuple", "user password")("ada", "S3CRET"),
+        {"user": "ada", "password": "S3CRET"}.items(),
+        {FieldName.USER: "ada", FieldName.PASSWORD: "S3CRET"},
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_fields_inside_objects_are_redacted_by_name(value: Any) -> None:
+    masked = {"user": "ada", "password": "***"}
+    for container in (list, tuple, deque, lambda items: dict(enumerate(items)).values()):
+        sanitized = sanitize_event({"one": value, "many": container([value])}, SecurityPolicy())
+        assert sanitized["one"] == masked
+        assert list(sanitized["many"]) == [masked]
+
+
+def test_an_object_that_fails_to_list_its_fields_is_not_written_as_text() -> None:
+    class Broken(BaseModel):
+        password: str = "S3CRET"
+
+        def __repr_args__(self) -> Any:
+            raise RuntimeError("no fields")
+
+    assert sanitize_event({"login": Broken()}, SecurityPolicy()) == {
+        "login": "<unprintable Broken object>"
+    }
+
+
+def test_objects_that_refer_to_each_other_are_written_once_per_path() -> None:
+    @dataclasses.dataclass
+    class Order:
+        id: int
+        user: Any
+
+    user: dict[str, Any] = {"name": "ada"}
+    user["orders"] = [Order(number, user) for number in range(50)]
+
+    sanitized = sanitize_event({"user": user, "same user": user}, SecurityPolicy())
+
+    orders = [{"id": number, "user": "<circular reference>"} for number in range(50)]
+    assert sanitized["user"] == sanitized["same user"] == {"name": "ada", "orders": orders}
+
+
+def test_an_exception_in_an_event_is_redacted_like_a_raised_one() -> None:
+    error = ConnectionError("postgresql://ada:S3CRET@db/app is down")
+    assert sanitize_event({"cause": error}, SecurityPolicy()) == {
+        "cause": "postgresql://***:***@db/app is down"
+    }
+
+
+def test_logging_a_database_model_never_queries_the_database() -> None:
+    sa = pytest.importorskip("sqlalchemy")
+    orm = pytest.importorskip("sqlalchemy.orm")
+
+    @dataclasses.dataclass
+    class User:
+        id: int
+        password: str
+
+    registry = orm.registry()
+    columns = sa.Column("id", sa.Integer, primary_key=True), sa.Column("password", sa.String)
+    registry.map_imperatively(User, sa.Table("users", registry.metadata, *columns))
+    engine = sa.create_engine("sqlite://")
+    registry.metadata.create_all(engine)
+    statements: list[str] = []
+    with orm.Session(engine) as session:
+        user = User(id=1, password="S3CRET")
+        session.add(user)
+        session.commit()  # expires what was loaded, so reading an attribute loads it again
+        sa.event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+
+        assert sanitize_event({"user": user}, SecurityPolicy()) == {"user": {}}
+        assert statements == []
+        session.refresh(user)
+        row = session.execute(sa.select(User.id, User.password)).one()
+        assert sanitize_event({"user": user, "row": row}, SecurityPolicy()) == {
+            "user": {"id": 1, "password": "***"},
+            "row": {"id": 1, "password": "***"},
+        }
 
 
 @pytest.mark.parametrize(
@@ -295,6 +407,15 @@ def test_otlp_attributes_keep_the_records_fields_with_an_event_key_allowlist() -
 
     assert record.request_id == "req-1"  # type: ignore[attr-defined]
     assert record.event == {"method": "GET"}  # type: ignore[attr-defined]
+
+
+def test_otlp_attributes_with_a_leading_underscore_are_redacted_too() -> None:
+    from fastapiobserver.otel.logs import _sanitize_record_custom_attributes
+
+    record = logging.makeLogRecord({"msg": "login", "_password": "S3CRET"})
+    _sanitize_record_custom_attributes(record, SecurityPolicy())
+
+    assert record._password == "***"  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(

@@ -13,10 +13,12 @@ from ..core.recording import SpanOwners, record_completed_call
 from ..db_queries import SQLALCHEMY_INSTRUMENTATION
 from ..http_calls import is_counted_http_span, mark_native_http_span
 from ..request_context import get_request_state
+from ..security import TrustedProxyPolicy
 from ..utils import endpoint_for_log
 from .lifecycle import flush_on_app_shutdown
 from .exclusions import build_excluded_urls_csv
 from .native import trace_natively
+from .parents import UntrustedParentFilter
 from .resource import (
     build_otlp_exporter,
     create_otel_resource,
@@ -39,6 +41,7 @@ def install_otel(
     app: FastAPI,
     settings: ObservabilitySettings,
     otel_settings: OTelSettings,
+    trusted_proxy_policy: TrustedProxyPolicy | None = None,
 ) -> None:
     if not otel_settings.enabled:
         return
@@ -111,13 +114,18 @@ def install_otel(
     # FastAPI 0.142+ traces requests itself, with spans for dependencies, the
     # endpoint and serialization; older versions need OpenTelemetry's instrumentation.
     excluded_urls_str = build_excluded_urls_csv(settings)
-    if not trace_natively(app, excluded_urls_str):
+    trusted_proxy_policy = trusted_proxy_policy or TrustedProxyPolicy()
+    if not trace_natively(app, excluded_urls_str, trusted_proxy_policy):
         instrument_kwargs: dict[str, Any] = {"tracer_provider": tracer_provider}
         if excluded_urls_str is not None:
             instrument_kwargs["excluded_urls"] = excluded_urls_str
         import_otel_module(
             "opentelemetry.instrumentation.fastapi"
         ).FastAPIInstrumentor.instrument_app(app, **instrument_kwargs)
+        build_stack = app.build_middleware_stack
+        app.build_middleware_stack = (  # type: ignore[method-assign]
+            lambda: UntrustedParentFilter(build_stack(), trusted_proxy_policy)
+        )
 
     flush_on_app_shutdown(app, tracer_provider)
 

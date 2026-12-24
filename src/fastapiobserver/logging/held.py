@@ -17,7 +17,7 @@ import sys
 
 from ..request_context import RequestState, get_request_id, get_request_state, get_trace_id
 from . import state
-from .queueing import cap_message
+from .queueing import OverflowPolicyQueueHandler
 
 # ponytail: fixed cap per request, newest kept; make it a setting if 200 isn't enough.
 _MAX_HELD_RECORDS = 200
@@ -35,7 +35,7 @@ class HeldLogFilter(logging.Filter):
 
     def __init__(
         self,
-        handler: logging.Handler,
+        handler: OverflowPolicyQueueHandler,
         level: int,
         lowest_level: int,
         sample_rate: float = 1.0,
@@ -57,7 +57,7 @@ class HeldLogFilter(logging.Filter):
         ):
             return True
         if request_state is not None:
-            request_state.hold_log(cap_message(record), _MAX_HELD_RECORDS)
+            request_state.hold_log(self.handler.prepare(record), _MAX_HELD_RECORDS)
         return False
 
     def _sampled(
