@@ -31,7 +31,7 @@ log record:
 
 | Tag in `event.diagnostics` | Trigger |
 |---|---|
-| `db.n_plus_one` | The same SQL statement text (compared by SHA-256, never logged) executed `>= 10` times in the request |
+| `db.n_plus_one` | The same SQL statement text (compared by SHA-256, never logged) executed `>= 10` times in the request. A comment at its end, such as SQLCommenter's trace ID, is left out |
 | `db.slow_query` | One SQL statement took at least `OBS_SLOW_QUERY_MS` (default `1000 ms`) |
 | `http.n_plus_one` | Outbound HTTP calls to the same method, host and path (with numeric, UUID and long hex path segments collapsed) ran `>= 10` times in the request. The warning names the method and host only, since a path can hold a secret |
 | `db.connection_held_during_http` | A SQLAlchemy connection stayed checked out across an outbound HTTP call and was held `>= 10 × db.ms` (or remained checked out at request end) |

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import logging
 import typing
+from contextlib import suppress
 
 import pytest
 
@@ -16,6 +17,11 @@ from fastapiobserver.request_context import (
 )
 from fastapiobserver.sinks import clear_sinks
 from tests.helpers import reset_otel_providers
+
+# While OpenTelemetry traces SQLAlchemy, create_engine() is wrapped. Imported first at such
+# a time, this module would keep the wrapped one, and trace engines after tracing ended.
+with suppress(ImportError):
+    importlib.import_module("sqlalchemy.ext.asyncio")
 
 
 @pytest.fixture(autouse=True)

@@ -37,7 +37,7 @@ once per `(method, route, statement_fingerprint)`:
 {"level": "WARNING", "message": "db.n_plus_one", "request_id": "...", "event": {"method": "GET", "route": "/orders", "statement_fingerprint": "<sha256>", "count": 12, "relationship": "Order.items", "code.file.path": "/app/orders.py", "code.line.number": 41, "code.function.name": "orders.list_orders"}}
 ```
 
-- `statement_fingerprint` is a SHA-256 digest of the statement without logging raw SQL text or parameters (up to 128 distinct fingerprints per request and 1,024 warning keys per middleware instance).
+- `statement_fingerprint` is a SHA-256 digest of the statement without logging raw SQL text or parameters (up to 128 distinct fingerprints per request and 1,024 warning keys per middleware instance). A comment at the end of the statement is left out, so SQLCommenter's trace IDs don't change it.
 - `code.*` identifies the innermost application frame that triggered the 10th execution.
 - `relationship` names the SQLAlchemy ORM relationship (e.g. `Order.items`) when triggered by lazy or relationship loading, even if serialized after the route handler returned.
 

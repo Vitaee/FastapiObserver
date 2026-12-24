@@ -206,7 +206,7 @@ def test_db_connection_held_during_http_warns_and_tracks_conn_held_ms(
 
     def _mock_http(req: httpx.Request) -> httpx.Response:
         if "slow-http" in str(req.url):
-            time.sleep(0.002)
+            time.sleep(0.05)  # far over ten times the query, on a busy machine too
         return httpx.Response(200, json={"ok": True})
 
     http_client = httpx.Client(transport=httpx.MockTransport(_mock_http), timeout=2.0)

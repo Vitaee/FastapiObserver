@@ -22,7 +22,7 @@ class RequestIdFilter(logging.Filter):
             record.request_id = get_request_id()
         if not getattr(record, "user_context", None):
             record.user_context = get_user_context()
-        if volume.COUNTING:
+        if volume.COUNTING and not hasattr(record, "_obs_route"):
             record._obs_route = volume.current_route()
         return True
 

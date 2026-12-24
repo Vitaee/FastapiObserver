@@ -39,10 +39,11 @@ from .otel.native import keep_native_logs_out
 from .otel.settings import invalid_otel_env_vars
 from .pools import watch_db_pool, watch_thread_pool
 from .propagation import install_request_id_propagation
-from .routes import check_routes
+from .routes import check_routes, iter_routes
 from .security import SecurityPolicy, TrustedProxyPolicy
 from .security.proxies import invalid_trusted_cidrs
 from .utils import endpoint_for_log as _endpoint_for_log
+from .utils import with_and_without_slash
 
 _LOGGER = logging.getLogger("fastapiobserver.fastapi")
 _REGISTERED_APPS: weakref.WeakSet[FastAPI] = weakref.WeakSet()
@@ -443,11 +444,11 @@ def _get_runtime_state(app: FastAPI) -> ObservabilityRuntimeState | None:
 def _auto_discover_excluded_routes(app: FastAPI, settings: ObservabilitySettings) -> None:
     """Auto-discover routes like /docs, /openapi.json, or include_in_schema=False."""
     # Build a set of paths to exclude
-    excluded = set(settings.metrics_exclude_paths)
+    excluded = set(with_and_without_slash(settings.metrics_exclude_paths))
     if settings.metrics_path:
         excluded.update(_build_exclude_path_variants(settings.metrics_path))
 
-    for route in app.routes:
+    for route in iter_routes(app.routes):
         path = getattr(route, "path", None)
         if not path:
             continue

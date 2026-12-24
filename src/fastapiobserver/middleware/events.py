@@ -7,6 +7,7 @@ from starlette.types import Scope
 
 from ..logging.queueing import MAX_MESSAGE_CHARS
 from ..request_context import UNMATCHED_ROUTE, RequestState, get_request_state, route_template
+from ..routes import iter_routes
 from ..security import SecurityPolicy
 from ..security.redaction import redact_body, redact_error_text
 
@@ -80,7 +81,7 @@ def _extract_route_template(scope: Scope, state: RequestState | None = None) -> 
 
     After routing, the scope holds the matched route's template (e.g.
     ``/users/{user_id}``). FastAPI doesn't record plain Starlette routes, such
-    as ones added with ``app.add_route()``, so those are matched here. Anything
+    as ones added with ``add_route()``, so those are matched here. Anything
     else reached no route, such as scanners, CORS preflights or requests an auth
     middleware rejected, and shares ``UNMATCHED_ROUTE`` instead of adding a time
     series per URL.
@@ -99,7 +100,7 @@ def _resolve_route_template(scope: Scope) -> str:
     if template:
         return template
     routes = getattr(scope.get("app"), "routes", ()) if scope.get("endpoint") is not None else ()
-    for route in routes:
+    for route in iter_routes(routes):
         path = getattr(route, "path", None)
         if path and route.matches(scope)[0] is not Match.NONE:
             return str(path)

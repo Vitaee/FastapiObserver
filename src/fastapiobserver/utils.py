@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import re
+from collections.abc import Iterable
 from typing import Any, Callable, ClassVar, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
@@ -51,6 +52,11 @@ def normalize_path(path: str, *, default: str = "/") -> str:
     if len(candidate) > 1:
         candidate = candidate.rstrip("/")
     return candidate
+
+
+def with_and_without_slash(paths: Iterable[str]) -> frozenset[str]:
+    """Normalized *paths*, and each with the trailing slash its route may be declared with."""
+    return frozenset(variant for path in paths for variant in (path, f"{path}/"))
 
 
 class InternalSettingsBase(BaseSettings):

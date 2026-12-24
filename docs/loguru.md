@@ -59,6 +59,17 @@ loguru_logger.bind(
 ).info("order.validation")
 ```
 
+Loguru's own levels keep their names, so `logger.success(...)` is written with
+`"level": "SUCCESS"`.
+
+## `enqueue=True`
+
+You don't need it to keep logging off the request's thread, as `fastapi-observer` has a
+queue of its own. It is for logging from several processes. With
+`install_loguru_bridge(enqueue=True)`, a line keeps the request ID, user context and
+trace IDs of its request, but `OBS_LOG_SAMPLE_RATE` and `OBS_LOG_LEVEL_ON_ERROR` treat
+it as written outside a request.
+
 ## Removing the Bridge
 
 ```python

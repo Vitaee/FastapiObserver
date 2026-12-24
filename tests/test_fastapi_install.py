@@ -10,7 +10,7 @@ from typing import Any
 import logging
 
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.testclient import TestClient
 
 import fastapiobserver.fastapi as fastapi_module
@@ -203,6 +203,42 @@ def test_auto_discover_excluded_routes_and_parameterized_paths() -> None:
     assert "/hidden/:id" in excluded_urls
     assert "/docs" in excluded_urls
     assert "/visible" not in excluded_urls
+
+
+def test_hidden_routes_of_included_routers_are_excluded_under_their_full_path() -> None:
+    def plain(request: Request) -> Response:
+        return Response()
+
+    inner = APIRouter(prefix="/inner")
+    inner.add_api_route("/hidden/{item_id}", lambda item_id: None, include_in_schema=False)
+    inner.add_api_route("/visible", lambda: None)
+    outer = APIRouter()
+    outer.include_router(inner)
+    outer.add_route("/plain", plain, include_in_schema=False)
+    internal = APIRouter()
+    internal.add_api_route("/stats", lambda: None)
+    app = FastAPI()
+    app.include_router(outer, prefix="/outer")
+    app.include_router(internal, prefix="/internal", include_in_schema=False)
+
+    install_observability(app, metrics_enabled=False)
+    run_lifespan(app)
+
+    excluded_urls = app.state._observability_state.excluded_urls
+    assert {"/outer/inner/hidden/{item_id}", "/outer/plain", "/internal/stats"} <= excluded_urls
+    assert "/outer/inner/visible" not in excluded_urls
+
+
+def test_an_excluded_path_covers_a_route_declared_with_a_trailing_slash() -> None:
+    app = FastAPI()
+    app.add_api_route("/health/", lambda: None)
+
+    install_observability(
+        app, ObservabilitySettings(metrics_exclude_paths=("/health/",)), metrics_enabled=False
+    )
+    run_lifespan(app)
+
+    assert {"/health", "/health/"} <= app.state._observability_state.excluded_urls
 
 
 def test_auto_discover_updates_active_otel_exclusion_list() -> None:
