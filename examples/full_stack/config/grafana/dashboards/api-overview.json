@@ -397,10 +397,75 @@
       }
     },
     {
+      "title": "Pool & Log Queue Usage",
+      "description": "Share of each limit in use. With a full thread or connection pool, requests wait. With a full log queue, log records are dropped.",
+      "type": "timeseries",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(fastapiobserver_db_pool_checked_out{job=\"$service\"}) by (engine) / sum(fastapiobserver_db_pool_limit{job=\"$service\"}) by (engine)",
+          "legendFormat": "DB pool {{engine}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(fastapiobserver_threadpool_busy{job=\"$service\"}) / sum(fastapiobserver_threadpool_limit{job=\"$service\"})",
+          "legendFormat": "thread pool",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(fastapiobserver_log_queue_size{job=\"$service\"}) / sum(fastapiobserver_log_queue_capacity{job=\"$service\"})",
+          "legendFormat": "log queue",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never" },
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "title": "Log Volume by Route",
+      "description": "Bytes of JSON log lines written per second, by the route of the request that wrote them. <none> is everything outside a request.",
+      "type": "timeseries",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rate(fastapiobserver_log_bytes_total{job=\"$service\"}[$__rate_interval])) by (route)",
+          "legendFormat": "{{route}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never" },
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
       "title": "API Logs",
       "description": "Live structured JSON logs from Loki.",
       "type": "logs",
-      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 44 },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 53 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [
         {

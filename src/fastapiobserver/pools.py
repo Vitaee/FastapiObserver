@@ -4,7 +4,7 @@ Two pools make requests wait without using CPU: AnyIO's thread pool, which runs
 sync endpoints and dependencies, and SQLAlchemy connection pools. Neither AnyIO
 nor SQLAlchemy has a hook for how long one call waited, so this reports when a
 pool is full: a warning at most once a minute per pool, checked as each request
-starts, and gauges on ``/metrics``. Requests still start when every thread and
+starts, and gauges of how full it is. Requests still start when every thread and
 connection is stuck, so a deadlock is reported too.
 """
 
@@ -16,7 +16,7 @@ import time
 import weakref
 from typing import Any
 
-from .diagnostics import report_diagnostic
+from .library_metrics import report_metric
 from .request_context import get_request_state
 from .utils import db_url_for_log
 
@@ -43,7 +43,7 @@ def watch_db_pool(engine: Any) -> None:
         label = _db_pools[engine] = db_url_for_log(engine.url)
         # Start its counter at zero: a series that first appears at one shows no
         # increase, and the first exhaustion would be missed by rate() and alerts.
-        report_diagnostic("db.pool_exhausted", label, 0)
+        report_metric("db.pool_exhausted", label, count=0)
 
 
 def thread_pool_usage() -> tuple[int, float, int] | None:
@@ -69,6 +69,7 @@ def check_pools() -> None:
     if limiter is not None and limiter.borrowed_tokens >= limiter.total_tokens:
         busy, limit, waiting = thread_pool_usage() or (0, 0, 0)
         if waiting:
+            report_metric("threadpool.saturated")
             _warn(
                 "threadpool.saturated",
                 "threadpool",
@@ -76,6 +77,7 @@ def check_pools() -> None:
             )
     for label, checked_out, limit in db_pool_usage():
         if checked_out >= limit:
+            report_metric("db.pool_exhausted", label)
             _warn(
                 "db.pool_exhausted",
                 label,
@@ -90,7 +92,6 @@ def _db_pool_limit(pool: Any) -> float:
 
 
 def _warn(message: str, pool: str, event: dict[str, Any]) -> None:
-    report_diagnostic(message, pool)
     state = get_request_state()
     if state is not None:
         # URLs, labels and credentials stay out of span attributes. Per-request

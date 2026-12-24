@@ -1,9 +1,22 @@
 from __future__ import annotations
 
-from fastapi import FastAPI
-import pytest
+import math
+import re
+from collections.abc import Collection
+from pathlib import Path
+from typing import Any
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.pool import QueuePool
+
+from fastapiobserver import install_observability, pools
 from fastapiobserver.config import ObservabilitySettings
+from fastapiobserver.library_metrics import LIBRARY_METRICS, report_metric
+from fastapiobserver.logging import flush_logging, volume
+from fastapiobserver.metrics import build_metrics_backend
 from fastapiobserver.otel import (
     OTelMetricsSettings,
     OTelSettings,
@@ -12,8 +25,10 @@ from fastapiobserver.otel import (
     install_otel,
     set_trace_sampling_ratio,
 )
+from fastapiobserver.polled_metrics import POLLED_METRICS
 import fastapiobserver.otel as otel_module
 import fastapiobserver.otel.resource as otel_resource_module
+from tests.helpers import prometheus_name
 
 
 def _without_opentelemetry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,6 +173,119 @@ def test_install_otel_metrics_replaces_default_proxy_provider(
 
     assert isinstance(provider, sdk_metrics.MeterProvider)
     assert metrics_api.get_meter_provider() is provider
+
+
+def _metric_reader() -> Any:
+    metrics_api = pytest.importorskip("opentelemetry.metrics")
+    sdk_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+    reader = pytest.importorskip("opentelemetry.sdk.metrics.export").InMemoryMetricReader()
+    metrics_api.set_meter_provider(sdk_metrics.MeterProvider(metric_readers=[reader]))
+    return reader
+
+
+def _exported(reader: Any) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+    """Each series of the library, under the name that Prometheus gives it by default."""
+    scopes = reader.get_metrics_data().resource_metrics[0].scope_metrics
+    [library] = [scope for scope in scopes if scope.scope.name == "fastapiobserver"]
+    return {
+        (
+            metric.name.replace(".", "_") + ("_total" if metric.data.is_monotonic else ""),
+            tuple(point.attributes.items()),
+        ): point.value
+        for metric in library.metrics
+        for point in metric.data.data_points
+    }
+
+
+def _on_metrics(names: Collection[str]) -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+    return {
+        (sample.name, tuple(sample.labels.items())): sample.value
+        for family in pytest.importorskip("prometheus_client").REGISTRY.collect()
+        for sample in family.samples
+        if sample.name in names
+    }
+
+
+def test_library_metrics_have_the_documented_names_over_otlp_and_on_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = _metric_reader()
+    guide = (Path(__file__).parents[1] / "docs/advanced.md").read_text(encoding="utf-8")
+    documented = {
+        name: tuple(labels.split(", ")) if labels else ()
+        for name, labels in re.findall(r"^- `(fastapiobserver_\w+)(?:\{(.+?)\})?`", guide, re.M)
+    }
+    reported = {
+        prometheus_name(name, metric): metric.labels for name, metric in LIBRARY_METRICS.items()
+    }
+    polled = {
+        prometheus_name(name, metric): metric.labels for name, metric in POLLED_METRICS.items()
+    }
+    assert documented == reported | polled
+
+    # As in the master process of Gunicorn's --preload: no app has started, so there are
+    # no pools or queue to add to those of the workers.
+    monkeypatch.setattr(pools, "_thread_limiter", None)
+    monkeypatch.setattr(volume, "COUNTING", False)
+    for _ in range(2):  # a second app in the process must not count twice
+        install_otel_metrics(ObservabilitySettings(), OTelMetricsSettings(enabled=True))
+    assert volume.COUNTING
+    # Without labels, there is one series: at zero from the start, so its first
+    # increase is not missed.
+    assert _exported(reader) == {(name, ()): 0 for name, labels in reported.items() if not labels}
+
+    build_metrics_backend(True)
+    for name, metric in LIBRARY_METRICS.items():
+        report_metric(name, *(f"{label} value" for label in metric.labels))
+
+    assert _exported(reader) == {
+        (name, tuple((label, f"{label} value") for label in labels)): 1
+        for name, labels in reported.items()
+    }
+    assert reported == {
+        name: tuple(label for label, _ in labels) for name, labels in _on_metrics(reported)
+    }
+
+
+def test_pools_and_log_pipeline_are_exported_over_otlp_as_on_metrics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reader = _metric_reader()
+    app = FastAPI()
+    app.get("/orders")(lambda: [])
+    unlimited = "sqlite:///unlimited.db"
+    engines = [
+        create_engine("sqlite://", poolclass=QueuePool, pool_size=2, max_overflow=1),
+        create_engine(unlimited, poolclass=QueuePool, max_overflow=-1),
+    ]
+    install_observability(
+        app,
+        ObservabilitySettings(),
+        metrics_enabled=True,
+        otel_metrics_settings=OTelMetricsSettings(enabled=True),
+        db_engine=engines,
+    )
+    names = {prometheus_name(name, metric) for name, metric in POLLED_METRICS.items()}
+    with TestClient(app) as client:
+        client.get("/orders")
+        flush_logging()
+        over_otlp = {
+            series: value for series, value in _exported(reader).items() if series[0] in names
+        }
+        on_metrics = _on_metrics(names)
+
+    assert {name for name, _ in on_metrics} == names
+    assert on_metrics["fastapiobserver_db_pool_limit", (("engine", "sqlite://"),)] == 3
+    # Without a limit there is nothing to export: OpenTelemetry has no infinity.
+    no_limit = ("fastapiobserver_db_pool_limit", (("engine", unlimited),))
+    assert on_metrics.items() - over_otlp.items() == {(no_limit, math.inf)}
+    assert not [r for r in caplog.records if r.name.startswith("opentelemetry")]  # it would warn
+    # Prometheus notices when a series is gone from /metrics. Over OTLP a state that
+    # ended would stay for five minutes, so the others are there too, at zero.
+    state = "fastapiobserver_sink_circuit_breaker_state_info"
+    assert over_otlp.items() - on_metrics.items() == {
+        ((state, (("sink", "stdout"), ("state", other))), 0) for other in ("open", "half_open")
+    }
 
 
 def test_hidden_routes_added_after_install_are_not_traced(span_exporter) -> None:

@@ -55,7 +55,7 @@ Design details:
 - Injects trace IDs into application logs for log-trace correlation.
 - Supports runtime sampling updates through the control plane.
 - Sends OTel logs in OTLP mode with the same sanitization policy.
-- Supports optional OTLP metrics export for unified OTel backends.
+- Supports optional [OTLP metrics export](#metrics-over-otlp) for unified OTel backends.
 - Flushes its providers when the app's lifespan ends, after the log queue has drained, for at most 5 seconds in total, and leaves them running for other apps in the process; the SDK's own `atexit` hook shuts them down at process exit, which can take another 10 seconds while the Collector is unreachable.
 
 ### Application-owned logging and OpenTelemetry
@@ -148,6 +148,19 @@ return 200 while logging `http: {"count": 1, "ms": 50.2,
 
 Without these helpers, other instrumented clients continue to contribute sampled
 client spans to the totals when tracing is enabled.
+
+### Metrics over OTLP
+
+`OBS_OTEL_METRICS_ENABLED=true` exports metrics to your OpenTelemetry backend, with or without `/metrics`:
+
+- **Requests:** `http.server.request.duration` and `http.server.active_requests`, from FastAPI itself on 0.142 and later. On older versions they come from OpenTelemetry's FastAPI instrumentation, which needs tracing on and calls the first one `http.server.duration`, in milliseconds, unless `OTEL_SEMCONV_STABILITY_OPT_IN=http` is set.
+- **The library's [own metrics](advanced.md#metrics):** diagnostics such as N+1 and slow queries, thread and connection pools, the log pipeline, and WebSockets. `fastapiobserver_db_n_plus_one_total{route}` on `/metrics` is `fastapiobserver.db.n_plus_one` here, with a `route` attribute. By default, Prometheus and the Collector turn that back into the first name, so the [bundled alert rules](deployment.md#alert-queries) match either.
+
+Things to know:
+
+- If one Prometheus both scrapes `/metrics` and receives an app's OTLP metrics, it has these library metrics twice, and sums over all series count double. Use one of the two.
+- Each worker process gets its own `service.instance.id`, which keeps their metrics apart. If you set that attribute yourself, give every worker a different value.
+- A database pool without a limit has no `fastapiobserver.db.pool_limit`, since OpenTelemetry can't export infinity.
 
 ### Latency per downstream host
 

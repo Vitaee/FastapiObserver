@@ -13,7 +13,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from starlette.requests import Request
 
-from ..diagnostics import report_diagnostic
+from ..library_metrics import report_metric
 from ..request_context import get_request_state
 from .events import _extract_route_template
 
@@ -68,9 +68,8 @@ def _record_validation_errors(request: Request, exc: RequestValidationError) -> 
             log_loc, metric_field = _format_loc(item.get("loc", ()))
             err_type = str(item.get("type") or "validation_error")[:64]
             details.append({"loc": log_loc, "type": err_type})
-            report_diagnostic(
-                "http.validation_error",
-                (route, _bounded_field_label(metric_field)),
+            report_metric(
+                "http.validation_errors", route, _bounded_field_label(metric_field)
             )
         if state is not None and details and not state.closed:
             state.validation_errors = details

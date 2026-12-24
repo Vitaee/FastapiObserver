@@ -64,6 +64,12 @@ def build_my_backend(*, service: str, environment: str, exemplars_enabled: bool)
 register_metrics_backend("my_backend", build_my_backend)
 ```
 
+With `OBS_METRICS_LATENCY_BUCKETS_SECONDS` set, the factory also gets
+`latency_buckets_seconds`, a tuple of numbers.
+
+A custom backend gets HTTP requests only. The diagnostic counters and WebSocket metrics
+go to Prometheus and OTLP.
+
 ### Formatter callables
 
 `StructuredJsonFormatter` takes `enrich_event` and `sanitize_payload` callables.

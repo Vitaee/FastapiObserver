@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - `OBS_LOG_EXCLUDE_PATHS` (`ObservabilitySettings.log_exclude_paths`): requests to these paths or route templates, such as `/health,/metrics`, write no `request.completed` line. A request that fails or takes `OBS_LOG_SLOW_REQUEST_MS` or longer still writes its line. It also applies with `configure_logging=False`.
+- `OBS_OTEL_METRICS_ENABLED=true` also exports the diagnostic counters, such as N+1 and slow queries, held connections and full pools. `fastapiobserver_db_n_plus_one_total` on `/metrics` is `fastapiobserver.db.n_plus_one` over OTLP, with the same labels. Prometheus turns it back into the first name by default, so the same queries and alerts match.
+- `OBS_METRICS_LATENCY_BUCKETS_SECONDS` (`ObservabilitySettings.metrics_latency_buckets_seconds`): your own buckets for the request latency histogram, on `/metrics` and over OTLP. The default ones end at 10 seconds, and a percentile can't read higher than that.
+- WebSocket metrics, on `/metrics` and over OTLP: `fastapiobserver_websocket_active_sessions{route}`, `fastapiobserver_websocket_sessions_total{route, outcome}` with the outcome `closed`, `rejected` or `failed`, and `fastapiobserver_websocket_messages_total{route, direction}`. The bundled alert rules warn when more than 5% of a route's sessions fail.
+- The thread pool, database pool, log queue, log volume and circuit breaker metrics are also exported over OTLP, and with several workers. In Prometheus multiprocess mode, every worker writes its own every 5 seconds, and `/metrics` adds them up. Before, a single worker's `/metrics` was the only place that had them. The bundled alert rules warn when a database pool has been more than 90% full for 5 minutes, and the bundled dashboard shows pool usage and log volume by route.
 - `log_queue.dropped`: a warning that says how many lines a full log queue dropped. It is written at the first drop, then at most once a minute and when the app stops. Before, only `/metrics` told, and not in Prometheus multiprocess mode.
 - Startup warnings for settings that would silently do nothing. `observability.settings_misspelled` names an `OBS_*` variable that nothing reads and the setting it resembles, such as `OBS_LOG_LEVEL` for `OBS_LOG_LEVL`. `observability.trusted_cidrs_invalid` names the entries of `OBS_TRUSTED_CIDRS` that aren't networks. `observability.otel_logs_not_exported` says that `OBS_OTEL_LOGS_ENABLED=true` exports nothing, because `OBS_OTEL_LOGS_MODE` is still `local_json` or the `[otel]` extra is missing.
 - `observability.profile_unknown`: a startup warning when `OBS_PROFILE` names no known profile. `OBS_PROFILE=prod` used to apply nothing, not even the `strict` redaction preset, without a word.
@@ -17,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - `request.failed` reports `response_completed: true` once the client got the error response. It was always `false` for an exception raised before the response started.
 - `client_ip` is logged without a port, and as `203.0.113.7` instead of `::ffff:203.0.113.7` when an IPv4 client reaches a server that listens on IPv6.
 - `OTelLogsSettings` and `OTelMetricsSettings` reject an unknown `protocol` in code, as `OTelSettings` does. They used gRPC instead, without a word.
+- In Prometheus multiprocess mode, `/metrics` drops the gauges of workers that no longer run, so Gunicorn's `child_exit` hook is no longer needed for it. The startup warning `metrics.multiprocess.process_stats_unavailable` is gone.
 - Log records that an OpenTelemetry export causes, and those logged inside `suppress_instrumentation()`, are no longer exported over OTLP. They stay in the local JSON logs, or go to stderr when `OBS_OTEL_LOGS_MODE=otlp`.
 
 ### Fixed
@@ -34,6 +39,9 @@ All notable changes to this project will be documented in this file.
 - The request ID of a proxy on the same host is accepted with Uvicorn's default flags. Uvicorn puts the client's address in place of the proxy's, so the library took the request for one from an unknown address and made up another ID.
 - Trusted proxies are recognized when the server listens on IPv6, where `10.0.0.5` arrives as `::ffff:10.0.0.5`. Before, their request IDs were dropped and `client_ip` was the proxy's address. They are also recognized in an `X-Forwarded-For` with ports, as Azure Application Gateway sends it, where `client_ip` could be the proxy's address too.
 - Worker processes can share `OBS_LOG_DIR`. Each one used to rotate the file once it was full, so backups were deleted long before their time: with four Uvicorn workers, 1,019 of 4,500 lines were gone before the files had reached their total limit. On Windows, processes still can't share a file.
+- In Prometheus multiprocess mode, a worker no longer crashes at startup when another one is creating its metric files at that moment, and a scrape no longer fails then. With six workers starting at once, 4 of 102 crashed.
+- `/metrics?name[]=…` finds the pool, log queue and circuit breaker metrics. It returned nothing for them.
+- With several apps in one process, `/metrics` lists each database and thread pool once. Every app added another copy.
 - The plugin guide's example log filter works. It looked for the path in the message, which is `request.completed` for every request.
 
 ### Security

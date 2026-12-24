@@ -76,7 +76,7 @@ exception messages in traces before exporting them from a sensitive app.
 
 ## Alert queries
 
-Ready-to-import Prometheus alert rules covering all 10 diagnostic counters, 5xx error rates, log queue drops, and sink circuit breakers live in [`examples/full_stack/config/alerts.yml`](https://github.com/Vitaee/FastapiObserver/blob/main/examples/full_stack/config/alerts.yml).
+Ready-to-import Prometheus alert rules covering all 10 diagnostic counters, database pools that are nearly full, 5xx error rates, failing WebSocket sessions, log queue drops, and sink circuit breakers live in [`examples/full_stack/config/alerts.yml`](https://github.com/Vitaee/FastapiObserver/blob/main/examples/full_stack/config/alerts.yml).
 
 ```promql
 # 5xx fraction per service (5 minutes); add a minimum-traffic guard for alerts.
@@ -92,7 +92,12 @@ histogram_quantile(
 
 # Traffic drop detection
 sum(rate(http_requests_total[5m])) by (service)
+
+# Open WebSocket sessions per route
+sum(fastapiobserver_websocket_active_sessions) by (job, route)
 ```
+
+The p95 can't read higher than the last [latency bucket](advanced.md#latency-buckets), 10 seconds by default.
 
 During an incident, the [runtime control plane](runtime-control.md) raises the
 log level or trace sampling ratio without a restart.

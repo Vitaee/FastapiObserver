@@ -164,7 +164,7 @@ flowchart TB
 
 - **Holding is off by default.** It's on only with `OBS_LOG_LEVEL_ON_ERROR` set, or `OBS_LOG_SAMPLE_RATE` below 1. Sampling does not hold `WARNING` and higher records; error-verbosity retention can hold them if they are below `OBS_LOG_LEVEL`.
 - **Default writes do not wait for sink I/O.** Formatting, redaction and writing happen on the listener thread. The default overflow policy drops records when the queue is full; choosing `block` can stall the calling thread up to its configured timeout. Application-owned logging follows its own handler behavior.
-- **Overload is counted, not hidden.** `/metrics` shows the queue's size, enqueued, dropped and blocked records, each sink's circuit-breaker state, and log bytes per route (in Prometheus multiprocess mode these per-worker metrics aren't exported).
+- **Overload is counted, not hidden.** A `log_queue.dropped` warning says how many records a full queue dropped. The [metrics](advanced.md#log-pipeline) show the queue's size, enqueued, dropped and blocked records, each sink's circuit-breaker state, and log bytes per route.
 - **After a fork**, as in gunicorn with `--preload`, the child process gets a new queue, new locks and a new listener thread. It doesn't touch anything the parent's threads could have been holding.
 - **When the app stops**, its lifespan waits for the queue to be written and flushes the outputs, but leaves logging running: other apps in the process share it, and a reused TestClient starts the app again. `atexit` stops the listener when the process exits.
 
@@ -218,6 +218,7 @@ flowchart TD
 - `request_context.py`: per-request state in a `ContextVar`, the request, trace and span IDs, and the call totals.
 - `db_queries.py` and `http_calls.py`: SQLAlchemy query counts from its events, and outbound HTTP counts from the client helpers, without tracing.
 - `pools.py` and `loop_watchdog.py`: the thread-pool and database-pool warnings, and the `event_loop.blocked` watchdog.
+- `library_metrics.py` and `polled_metrics.py`: the library's own metrics, defined once for `/metrics` and OTLP. The first are counted as something happens, such as an N+1 query. The second are read when they are exported, such as the size of the log queue.
 - `experimental.py`: `observe_operation()`, the experimental operation boundary for code outside requests.
 - `testing.py`: `assert_query_budget()`, a native SQL query budget for tests.
 

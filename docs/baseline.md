@@ -12,9 +12,9 @@ current source on every test run.
 The probe normalizes timestamps, generated request IDs, elapsed durations, the
 library version and exception stack locations. Field names and outcomes must
 match exactly. It leaves out fields and settings added since 2.2.1, which have their own
-contract tests: `ObservabilitySettings.slow_query_ms`, `http.route`, `observation`,
-`log_sampling`, `response_bytes`, `response_start_ms`, `first_body_ms` and
-`stream_duration_ms`.
+contract tests: `ObservabilitySettings.slow_query_ms`, `log_exclude_paths` and
+`metrics_latency_buckets_seconds`, `http.route`, `observation`, `log_sampling`,
+`response_bytes`, `response_start_ms`, `first_body_ms` and `stream_duration_ms`.
 
 One outcome differs on purpose, and the test says so: `response_completed` is now
 `true` for the exception record. 2.2.1 did not see the 500 response that Starlette
@@ -47,7 +47,8 @@ contacts no backend.
 | Field/header redaction | `test_security_redaction.py`, `test_body_media_allowlist.py` | Name-based; SQL tracing payloads need their own review |
 | Bounded queue and blocked-sink behavior | `test_log_queue_controls.py`, `test_logging_shutdown.py`, `test_production_runtime.py` | Limits count records, not bytes; application handlers can block |
 | Fork safety and recycled workers | `test_fork_queue_listener.py`, `test_processes.py` | POSIX only |
-| Prometheus labels stay bounded | `test_route_template_cardinality.py`, `test_metrics_contracts.py` | Queue, pool and process collectors are left out in multiprocess mode |
+| Prometheus labels stay bounded | `test_route_template_cardinality.py`, `test_metrics_contracts.py` | `process_*` metrics are left out in multiprocess mode |
+| Metrics of several workers | `test_processes.py`, `test_otel_integration.py` | In multiprocess mode, pool and log pipeline metrics are up to 5 seconds old; on Windows, a killed worker's gauges stay |
 | OTLP delivery and borrowed providers | `test_otlp_export_integration.py`, `test_otel_lifecycle.py`, `test_application_logging.py` | Best-effort delivery: OTLP retries can duplicate records, and a killed process loses queued ones |
 | Production and release gates | `test_production_runtime.py`, `test_release_ref.py`, shared validation workflow | The [release budgets](contributing.md#release-validation-budgets) apply to the test workload. CPU comparisons are [manual](benchmarks.md#manual-version-comparison); `test_compare_overhead.py` checks only their arithmetic |
 

@@ -25,6 +25,7 @@ from .metrics import (
     collapse_dynamic_segments,
     mount_backend_metrics_endpoint,
 )
+from .metrics.prometheus import copying_polled_metrics
 from .middleware.request_logging import (
     RequestLoggingMiddleware,
     install_error_response_observer,
@@ -131,11 +132,19 @@ def install_observability(
     # --- 3. Metrics backend ---
     metrics_backend = _setup_metrics_backend(app, settings, metrics_enabled)
 
-    # --- 4. OTel tracing ---
+    # --- 4. OTel tracing and metrics ---
     if otel_settings and otel_settings.enabled:
         install_otel(app, settings, otel_settings)
+    # Before the database pools, which start their counters at zero.
+    if otel_metrics_settings and otel_metrics_settings.enabled:
+        install_otel_metrics(
+            settings,
+            otel_metrics_settings,
+            app=app,
+            otel_settings=otel_settings,
+        )
 
-    # --- 4b. Database pools, tracing + SQLCommenter ---
+    # --- 5. Database pools, tracing + SQLCommenter ---
     if db_engine is not None:
         engines = _as_engine_list(db_engine)
         for engine in engines:
@@ -144,15 +153,6 @@ def install_observability(
             count_queries(sync_engine)
         if otel_settings and otel_settings.enabled:
             _setup_database_tracing(engines, db_commenter_enabled, db_commenter_options)
-
-    # --- 5. OTel metrics ---
-    if otel_metrics_settings and otel_metrics_settings.enabled:
-        install_otel_metrics(
-            settings,
-            otel_metrics_settings,
-            app=app,
-            otel_settings=otel_settings,
-        )
 
     # --- 6. Middleware & Security Setup ---
     _setup_request_middleware(
@@ -366,6 +366,7 @@ def _setup_metrics_backend(
         environment=settings.environment,
         exemplars_enabled=settings.exemplars_enabled,
         backend=settings.metrics_backend,
+        latency_buckets_seconds=settings.metrics_latency_buckets_seconds,
     )
 
     mount_backend_metrics_endpoint(
@@ -532,14 +533,15 @@ async def observability_lifespan(app: FastAPI) -> typing.AsyncGenerator[typing.A
             watchdog = EventLoopWatchdog(state.settings.loop_block_threshold_ms / 1000)
             watchdog.start()
 
-    try:
-        yield {}
-    finally:
-        if watchdog:
-            watchdog.stop()
-        if state:
-            state.lifespan_running = False  # a reused TestClient starts the app again
-        _teardown_observability(app)
+    with copying_polled_metrics():  # around the teardown, which writes the last log lines
+        try:
+            yield {}
+        finally:
+            if watchdog:
+                watchdog.stop()
+            if state:
+                state.lifespan_running = False  # a reused TestClient starts the app again
+            _teardown_observability(app)
 
 
 def _register_observability_lifespan(app: FastAPI) -> None:

@@ -97,14 +97,14 @@ class _Engine:
 
 def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> None:
     pool = _QueuePool(size=2, max_overflow=1)
-    engine = _Engine(pool)
+    engines = [_Engine(pool), _Engine(_QueuePool(size=5, max_overflow=0))]  # one database
     app = FastAPI()
 
     @app.get("/ping")
     async def ping() -> dict[str, str]:
         return {}
 
-    install_observability(app, ObservabilitySettings(), metrics_enabled=True, db_engine=engine)
+    install_observability(app, ObservabilitySettings(), metrics_enabled=True, db_engine=engines)
     exhausted = {"engine": "postgresql://app:***@db/orders"}
     name = "fastapiobserver_db_pool_exhausted_total"
     # Present before the first exhaustion, so that one shows as an increase.
@@ -119,15 +119,20 @@ def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> N
 
     [warning] = _warnings(caplog, "db.pool_exhausted")
     assert warning.event == {  # type: ignore[attr-defined]
-        "engine": "postgresql://app:***@db/orders",
+        **exhausted,
         "checked_out": 3,
         "limit": 3,
     }
+    # The two pools share a label, so they are one series.
     metrics = prometheus_client.generate_latest().decode()
     label = 'engine="postgresql://app:***@db/orders"'
     assert f"fastapiobserver_db_pool_checked_out{{{label}}} 3.0" in metrics
-    assert f"fastapiobserver_db_pool_limit{{{label}}} 3.0" in metrics
+    assert f"fastapiobserver_db_pool_limit{{{label}}} 8.0" in metrics
+    assert metrics.count(f"fastapiobserver_db_pool_limit{{{label}}}") == 1
     assert _counted("fastapiobserver_db_pool_exhausted_total", **exhausted) - counted == 2
+    # Found by name too, though there may have been no pool when /metrics was set up.
+    by_name = client.get("/metrics", params={"name[]": "fastapiobserver_db_pool_limit"}).text
+    assert f"fastapiobserver_db_pool_limit{{{label}}} 8.0" in by_name
 
 
 def test_threadpool_gauges_wait_for_an_app_to_start(monkeypatch: pytest.MonkeyPatch) -> None:

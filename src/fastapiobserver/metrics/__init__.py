@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from fastapi import FastAPI
 
@@ -79,6 +79,7 @@ def build_metrics_backend(
     environment: str = "development",
     exemplars_enabled: bool = False,
     backend: str = "prometheus",
+    latency_buckets_seconds: tuple[float, ...] = (),
 ) -> MetricsBackend:
     """Factory for selecting the appropriate metrics backend."""
     if not enabled:
@@ -89,10 +90,15 @@ def build_metrics_backend(
         raise ValueError(
             f"Unknown metrics backend: {backend!r}. Available backends: {available_csv}"
         )
+    # Only when set: a registered factory needn't know this option.
+    options: dict[str, Any] = (
+        {"latency_buckets_seconds": latency_buckets_seconds} if latency_buckets_seconds else {}
+    )
     return factory(
         service=service,
         environment=environment,
         exemplars_enabled=exemplars_enabled,
+        **options,
     )
 
 

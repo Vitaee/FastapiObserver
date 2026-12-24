@@ -396,7 +396,23 @@ def test_runtime_control_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.token_env_var == "CONTROL_TOKEN"
 
 
-@pytest.mark.parametrize("field", ["log_exclude_paths"])
+def test_latency_buckets_are_sorted_and_unique(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OBS_METRICS_LATENCY_BUCKETS_SECONDS", "30, 0.5,1,0.5")
+
+    assert ObservabilitySettings().metrics_latency_buckets_seconds == (0.5, 1, 30)
+
+
+@pytest.mark.parametrize("value", ["0,1", "inf", "50ms"])
+def test_latency_buckets_must_be_positive_numbers(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("OBS_METRICS_LATENCY_BUCKETS_SECONDS", value)
+
+    with pytest.raises(ValidationError):
+        ObservabilitySettings()
+
+
+@pytest.mark.parametrize("field", ["log_exclude_paths", "metrics_latency_buckets_seconds"])
 def test_a_list_setting_rejects_a_single_value_in_code(field: str) -> None:
     with pytest.raises(ValidationError, match="valid tuple"):
         ObservabilitySettings(**{field: 5})

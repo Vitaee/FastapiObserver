@@ -87,6 +87,7 @@ Notes:
 | `OBS_METRICS_BACKEND` | `prometheus` | Registered backend name used by `install_observability()` |
 | `OBS_METRICS_PATH` | `/metrics` | Metrics endpoint path |
 | `OBS_METRICS_EXCLUDE_PATHS` | `/metrics,/health,/healthz,/docs,/openapi.json` | Skip request metrics for noisy endpoints. Comma-separated or a JSON array. Empty drops these defaults; the metrics path, FastAPI's docs routes and routes with `include_in_schema=False` are still skipped once the app starts |
+| `OBS_METRICS_LATENCY_BUCKETS_SECONDS` | - | Your own buckets for the request latency histogram: their upper bounds in seconds, such as `0.1,0.5,1,5,15,30,60`. See [latency buckets](advanced.md#latency-buckets) |
 | `OBS_METRICS_EXEMPLARS_ENABLED` | `false` | Enable exemplars where supported |
 | `OBS_METRICS_FORMAT` | `negotiate` | `negotiate` lets `prometheus_client` pick from the `Accept` header; `openmetrics` or `prometheus` always serve that format. Responses are gzipped when the scraper accepts it |
 

@@ -16,7 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from ..config import ObservabilitySettings
 from ..core.recording import CallKind
-from ..diagnostics import report_diagnostic
+from ..library_metrics import report_metric
 from ..logging.filters import RequestIdFilter, TraceContextFilter
 from ..logging.held import LogSamplingFilter, keep_request_logs, will_write_request_log
 from ..gc_pauses import GC_PAUSE_SECONDS, gc_seconds
@@ -33,7 +33,12 @@ from ..security import (
 from ..utils import with_and_without_slash
 from .body_capture import _BodyCapture
 from .context import _RequestContextManager
-from .events import _RequestEventBuilder, _classify_error, _extract_route_template
+from .events import (
+    _RequestEventBuilder,
+    _classify_error,
+    _extract_route_template,
+    _resolve_route_template,
+)
 from .headers import _get_header, _upsert_header
 from .ip import _IpResolver
 from .metrics import _MetricsRecorder
@@ -124,6 +129,7 @@ class _Session:
     state: RequestState
     start: float
     accepted: bool = False
+    accepted_route: str = UNMATCHED_ROUTE  # labels what is counted while it is open
     close_code: int | None = None
     messages_received: int = 0
     messages_sent: int = 0
@@ -425,6 +431,7 @@ class RequestLoggingMiddleware:
             session.messages_received += 1
             session.bytes_received += _ws_frame_bytes(message)
             session.state.forget_unrepeated_calls()
+            report_metric("websocket.messages", session.accepted_route, "received")
         elif message_type == "websocket.disconnect":
             session.close_code = int(message.get("code") or 1000)
             session.state.disconnected = True
@@ -435,14 +442,20 @@ class RequestLoggingMiddleware:
         message_type = message["type"]
         if message_type == "websocket.accept":
             session.accepted = True
+            # Not kept as the log line's route: a middleware may accept before routing.
+            session.accepted_route = _resolve_route_template(session.scope)
+            report_metric("websocket.active_sessions", session.accepted_route)
         elif message_type == "websocket.send":
             session.messages_sent += 1
             session.bytes_sent += _ws_frame_bytes(message)
             session.state.forget_unrepeated_calls()
+            report_metric("websocket.messages", session.accepted_route, "sent")
         elif message_type == "websocket.close":
             session.close_code = int(message.get("code") or 1000)
 
     def _finalize_session(self, session: _Session) -> None:
+        if session.accepted:
+            report_metric("websocket.active_sessions", session.accepted_route, count=-1)
         finished = time.perf_counter()
         state = session.state
         # Cumulative process GC time spans a session's whole lifetime, so skip gc.pause.
@@ -455,6 +468,7 @@ class RequestLoggingMiddleware:
             level, outcome = logging.WARNING, "rejected"
         else:
             level, outcome = logging.INFO, "closed"
+        report_metric("websocket.sessions", route_template, outcome)
         if self.logger.isEnabledFor(level):
             close_code = session.close_code
             if close_code is None:
@@ -504,7 +518,7 @@ class RequestLoggingMiddleware:
                 name, metric_method, route_template, str(details.get("target", "")), details
             )
         if request_state.gc_pause_seconds is not None:
-            report_diagnostic("gc.pause")
+            report_metric("gc.pause")
 
     def _observe_response(self, exchange: _Exchange, duration_seconds: float) -> None:
         if not isinstance(self.metrics_backend, NoopMetricsBackend):
@@ -563,7 +577,7 @@ class RequestLoggingMiddleware:
         dedup_id: str,
         details: dict[str, str | int],
     ) -> None:
-        report_diagnostic(diagnostic, route)
+        report_metric(diagnostic, route)
         key = (diagnostic, method, route, dedup_id)
         if key in self._reported_statements:
             return

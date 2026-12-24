@@ -23,6 +23,11 @@ from tests.helpers import reset_otel_providers
 with suppress(ImportError):
     importlib.import_module("sqlalchemy.ext.asyncio")
 
+# Its first import decides whether this process writes files for several workers. Without
+# this, that could happen in a test that sets PROMETHEUS_MULTIPROC_DIR.
+with suppress(ImportError):
+    importlib.import_module("prometheus_client")
+
 
 @pytest.fixture(autouse=True)
 def reset_global_state() -> typing.Generator[None, None, None]:

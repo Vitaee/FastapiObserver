@@ -18,6 +18,7 @@ import pytest
 
 import fastapiobserver
 from fastapiobserver import ObservabilitySettings
+from fastapiobserver.library_metrics import Metric
 from fastapiobserver.logging import setup_logging
 
 SRC = str(Path(fastapiobserver.__file__).resolve().parents[1])
@@ -84,6 +85,11 @@ def reset_otel_providers() -> None:
 
 def subprocess_env(**extra: str) -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": SRC, **extra}
+
+
+def prometheus_name(name: str, metric: Metric) -> str:
+    """What a library metric is called on /metrics and, by default, after OTLP."""
+    return f"fastapiobserver_{name.replace('.', '_')}" + ("" if metric.is_gauge else "_total")
 
 
 def run_python(

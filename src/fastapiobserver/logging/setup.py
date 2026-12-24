@@ -300,6 +300,8 @@ def _restart_queue_listener_in_child() -> None:
     state._LOGGING_LOCK = threading.Lock()
     for module_name, attribute, factory in (
         ("fastapiobserver.logging.volume", "_LOCK", threading.Lock),
+        # The parent's lines aren't the child's, and every worker would count them.
+        ("fastapiobserver.logging.volume", "_BYTES_BY_ROUTE", dict),
         ("fastapiobserver.request_context", "_CALLS_LOCK", threading.Lock),
         ("fastapiobserver.otel.settings", "_RUNTIME_LOCK", threading.RLock),
         ("fastapiobserver.plugins", "_LOCK", threading.RLock),

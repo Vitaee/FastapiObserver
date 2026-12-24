@@ -45,7 +45,7 @@ def snapshot() -> dict[str, Any]:
         }
     # Additive settings have their own contract tests. Retain exact comparison
     # for every setting frozen from the 2.2.1 tag.
-    for name in ("slow_query_ms", "log_exclude_paths"):
+    for name in ("slow_query_ms", "log_exclude_paths", "metrics_latency_buckets_seconds"):
         settings["ObservabilitySettings"].pop(name, None)
 
     payloads = []

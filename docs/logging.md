@@ -172,7 +172,7 @@ Two pools make requests wait without using CPU:
 {"level": "WARNING", "logger": "fastapiobserver.pools", "message": "db.pool_exhausted", "event": {"engine": "postgresql://app@db/orders", "checked_out": 15, "limit": 15}}
 ```
 
-The pool gauges and counters on `/metrics` are listed under [metrics](advanced.md#metrics).
+To see how full they are before that happens, use the [pool metrics](advanced.md#thread-and-connection-pools).
 
 ## JSON Schema Contract
 

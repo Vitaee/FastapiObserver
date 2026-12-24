@@ -111,6 +111,10 @@ class ObservabilitySettings(InternalSettingsBase):
     metrics_format: MetricsFormat = Field(
         default="negotiate", validation_alias="OBS_METRICS_FORMAT"
     )
+    # Upper bounds of the request latency histogram's buckets. Empty keeps the default ones.
+    metrics_latency_buckets_seconds: Annotated[
+        tuple[Annotated[float, Field(gt=0, allow_inf_nan=False)], ...], NoDecode
+    ] = Field(default=(), validation_alias="OBS_METRICS_LATENCY_BUCKETS_SECONDS")
 
     # --- event loop ---
     # Log the blocking call's stack when the loop doesn't run for this long.
@@ -177,11 +181,16 @@ class ObservabilitySettings(InternalSettingsBase):
         parsed = parse_csv(value, optional=True, nullish_values=frozenset())
         return DEFAULT_METRICS_EXCLUDE_PATHS if parsed is None else parsed
 
-    @field_validator("log_exclude_paths", mode="before")
+    @field_validator("log_exclude_paths", "metrics_latency_buckets_seconds", mode="before")
     @classmethod
     def _parse_list(cls, value: object) -> object:
         # The rest is left to Pydantic, which rejects what isn't a list.
         return parse_csv(value) if isinstance(value, str) else value
+
+    @field_validator("metrics_latency_buckets_seconds")
+    @classmethod
+    def _sort_latency_buckets(cls, value: tuple[float, ...]) -> tuple[float, ...]:
+        return tuple(sorted(set(value)))
 
     @field_validator("metrics_exclude_paths", "log_exclude_paths")
     @classmethod
