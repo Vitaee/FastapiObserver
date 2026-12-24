@@ -20,6 +20,13 @@ DEFAULT_REDACTED_FIELDS = (
     "access_token",
     "refresh_token",
     "client_secret",
+    # Not "tokens" by itself, which is what language models count: "max_tokens".
+    "passwords",
+    "secrets",
+    "cookies",
+    "api-keys",
+    "access_tokens",
+    "refresh_tokens",
 )
 
 DEFAULT_REDACTED_HEADERS = (

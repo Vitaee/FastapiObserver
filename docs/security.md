@@ -22,7 +22,9 @@ A name is also masked when it holds a configured name as whole words, split at
 `_`, `-`, `.`, capital letters and digits. `password` covers `new_password`,
 `passwordConfirmation` and `password2`; `token` covers `id_token`, `accessToken`
 and `X-Auth-Token`; `api_key` covers `x_api_key`. Part of a word does not match:
-`max_tokens`, `tokenizer`, `passwordless` and `secretary` stay visible. This can
+`tokenizer`, `passwordless` and `secretary` stay visible. Plurals such as `passwords`,
+`secrets`, `cookies`, `api_keys` and `access_tokens` are in the list too, but not
+`tokens` by itself, so that counts such as `max_tokens` stay visible. This can
 mask a harmless field such as `token_type` or `password_changed_at`.
 
 The fields of an object match too. In `event`, `user_context` and enriched fields, Pydantic

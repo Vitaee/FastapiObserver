@@ -17,4 +17,8 @@ def test_released_public_interface_and_fastapi_output():
     # 2.2.1 did not see the 500 response that Starlette sends for an unhandled exception.
     [failed] = [r for r in expected["fastapi_records"] if r["message"] == "request.failed"]
     failed["event"]["response_completed"] = True
+    # Nor did it mask plural names.
+    expected["settings"]["SecurityPolicy"]["redacted_fields"]["default"] += [
+        "passwords", "secrets", "cookies", "api-keys", "access_tokens", "refresh_tokens",
+    ]
     assert probe.snapshot() == expected
