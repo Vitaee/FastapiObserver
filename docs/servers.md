@@ -23,6 +23,8 @@ its startup lines and its access line appear as plain text beside the JSON lines
 uvicorn.run(app, host="0.0.0.0", port=8000, log_config=None)
 ```
 
+Uvicorn's own handling of `X-Forwarded-For`, on by default, works with the library's; see [behind a proxy](security.md#behind-a-proxy).
+
 ## gunicorn with `UvicornWorker`
 
 Request lines and your app's logs are JSON by default. Gunicorn's own lines (`Starting gunicorn`, `Booting worker`, signals) come from the master process, which never imports your app, so they stay plain text unless gunicorn is told to use the JSON formatter.

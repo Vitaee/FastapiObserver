@@ -24,7 +24,7 @@ otel_settings = OTelSettings(
 
 otel_logs_settings = OTelLogsSettings(
     enabled=True,
-    logs_mode="both",                 # "local_json", "otlp", or "both"
+    logs_mode="both",                 # or "otlp"; the default, "local_json", exports nothing
     otlp_endpoint="http://localhost:4317",
     protocol="grpc",
 )
@@ -49,6 +49,7 @@ Design details:
 - On FastAPI 0.142 and later, requests are traced by FastAPI's own OpenTelemetry support, with spans for dependency resolution, the endpoint and serialization. Older versions, or `FastAPI(telemetry={"tracing": False})`, use OpenTelemetry's FastAPI instrumentation. See [decision 0010](decisions/0010-trace-with-fastapis-own-opentelemetry.md).
 - A failed request's server span has `error.type` and an `ERROR` status. The exception message and stack trace stay in the redacted `request.failed` log line, which carries the same `trace_id`.
 - When OTLP log export is on, FastAPI's own error log export is turned off, so error logs reach the backend once, redacted.
+- An `OTEL_*` variable whose value can't be used counts as unset and never stops the app; a [startup warning](configuration.md#startup-warnings) names it.
 - Reuses an externally configured tracer provider if one already exists.
 - Injects trace IDs into application logs for log-trace correlation.
 - Supports runtime sampling updates through the control plane.

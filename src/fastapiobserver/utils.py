@@ -3,10 +3,15 @@ from __future__ import annotations
 import importlib
 import json
 import re
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, ClassVar, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 _NULLISH_VALUES = frozenset({"none", "null", "unset"})
 # Each matches a whole segment only, so `/auth/2fa` stays as it is.
@@ -53,10 +58,31 @@ class InternalSettingsBase(BaseSettings):
 
     Each field is read from its alias only. Matching field names too would read
     variables nobody meant for this library, such as ``PATH`` or ``ENABLED``.
+
+    An empty variable counts as unset, except for those in ``_empty_lists``: there it
+    is an empty list.
     """
 
     model_config = SettingsConfigDict(extra="ignore", case_sensitive=False)
+    _empty_lists: ClassVar[frozenset[str]] = frozenset()
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Not the env_ignore_empty option, which has no exceptions.
+        if isinstance(env_settings, EnvSettingsSource):
+            env_settings.env_vars = {
+                name: value
+                for name, value in env_settings.env_vars.items()
+                if value or name.upper() in cls._empty_lists
+            }
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
 
 
 class EnvLoadable:
@@ -104,9 +130,7 @@ def parse_csv(
         if optional and normalized_text.lower() in nullish_values:
             return None
         items = tuple(part.strip() for part in value.split(",") if part.strip())
-    elif isinstance(value, tuple):
-        items = tuple(str(item).strip() for item in value if str(item).strip())
-    elif isinstance(value, list):
+    elif isinstance(value, (tuple, list, set, frozenset)):
         items = tuple(str(item).strip() for item in value if str(item).strip())
     else:
         return None if optional else default
@@ -122,29 +146,6 @@ def parse_csv(
     if optional:
         return items
     return items or default
-
-
-def normalize_protocol(
-    value: object,
-    *,
-    allowed: set[str] | frozenset[str],
-    default: str | None = None,
-    strict: bool = False,
-    label: str = "protocol",
-) -> str:
-    if value is None:
-        if default is not None:
-            return default
-        raise ValueError(f"Invalid {label}: {value}")
-
-    normalized_value = str(value).strip().lower()
-    if normalized_value in allowed:
-        return normalized_value
-    if strict:
-        raise ValueError(f"Invalid {label}: {value}")
-    if default is not None:
-        return default
-    raise ValueError(f"Invalid {label}: {value}")
 
 
 def lazy_import(

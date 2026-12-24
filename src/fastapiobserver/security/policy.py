@@ -1,5 +1,5 @@
 import os
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings
@@ -224,6 +224,11 @@ class TrustedProxyPolicy(EnvLoadable, BaseModel):
 
 
 class _SecurityPolicySettings(InternalSettingsBase):
+
+    # An empty allowlist allows nothing. Ignoring it would allow everything.
+    _empty_lists: ClassVar[frozenset[str]] = frozenset(
+        {"OBS_HEADER_ALLOWLIST", "OBS_EVENT_KEY_ALLOWLIST", "OBS_BODY_CAPTURE_MEDIA_TYPES"}
+    )
 
     redaction_preset: str | None = Field(
         default=None,

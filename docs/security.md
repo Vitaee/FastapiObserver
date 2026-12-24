@@ -59,6 +59,24 @@ handlers and exporters require their own sanitizer. So do spans that OpenTelemet
 instrumentations record: the SQLAlchemy one sets a failed query's span status to the
 database's error message, which on PostgreSQL can hold the conflicting key.
 
+### Behind a proxy
+
+A request's `X-Request-ID` and `traceparent` count only when they come from an address in
+`OBS_TRUSTED_CIDRS`, by default private networks and loopback. With
+`OBS_HONOR_FORWARDED_HEADERS=true`, `client_ip` is the rightmost address in
+`X-Forwarded-For` that isn't in one of those networks.
+
+- **Ports are ignored.** Azure Application Gateway adds them to `X-Forwarded-For`, as in
+  `203.0.113.7:51234`, and AWS load balancers can be set to.
+- **IPv4 on an IPv6 socket counts as IPv4.** `::ffff:10.0.0.5`, as a server listening on
+  `::` sees the peer, is trusted and logged like `10.0.0.5`.
+- **Uvicorn can hide the proxy.** For the proxies in its `--forwarded-allow-ips`, by
+  default one on the same host, Uvicorn puts the client's address in place of the proxy's.
+  Such a request counts as coming from `127.0.0.1`, so the proxy's request ID is accepted
+  unless you left loopback out of `OBS_TRUSTED_CIDRS`. With `--forwarded-allow-ips='*'`,
+  anyone who can reach Uvicorn directly can choose their address and request ID.
+- **A hidden proxy that writes ports isn't recognized**, so its requests get a new ID.
+  `--no-proxy-headers` avoids that, but Uvicorn then ignores `X-Forwarded-Proto` too.
 
 ### Keep your own sanitizer
 

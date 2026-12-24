@@ -1,6 +1,6 @@
 # 0013: Every setting has one name
 
-**Status:** accepted · **Reviewed:** 2026-11-01 · Supersedes the warning named in [0012](0012-no-sinks-from-installed-packages.md). Records before this one use the 1.x variable names.
+**Status:** accepted · **Reviewed:** 2026-12-24 · Supersedes the warning named in [0012](0012-no-sinks-from-installed-packages.md). Records before this one use the 1.x variable names.
 
 ## Context
 
@@ -18,11 +18,14 @@ The settings models also matched variables named like their fields. `ENABLED=tru
 - Every variable the library owns starts with `OBS_`. A 1.x name becomes `OBS_` plus that name.
 - For OpenTelemetry it reads the specification's variables: `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRIC_EXPORT_INTERVAL`, and `OTEL_EXPORTER_OTLP_PROTOCOL` with its per-signal forms. It doesn't read endpoints: OpenTelemetry's exporters read `OTEL_EXPORTER_OTLP_*ENDPOINT` themselves ([0006](0006-delegate-to-opentelemetry.md)).
 - A setting is read only from its documented name, never from its field name. `ObservabilitySettings`, the one model built from field names in code, adds `OBS_` to them for the environment.
+- A value that can't be used stops the app for an `OBS_*` variable, and counts as unset for an `OTEL_*` one. The specification asks for the second, and those variables are often set for many services at once, so one value for another service's sampler must not stop this one. A startup warning names them. It also covers `OBS_PROFILE`, `OBS_OTEL_LOGS_MODE` and `OBS_TRUSTED_CIDRS`, which never stopped the app.
+- An `OBS_*` variable that nothing reads is named only when it closely resembles a setting. Other software uses the prefix too, such as object storage and OBS Studio.
 - At startup, `observability.settings_retired` lists the 1.x variables still set, each with its replacement. Setting the replacement stops it, so an app that sets `LOG_LEVEL` for itself isn't warned forever.
 
 ## Evidence
 
 - **Tests:** in [`test_config_settings.py`](https://github.com/Vitaee/FastapiObserver/blob/main/tests/test_config_settings.py), `test_settings_ignore_variables_named_like_their_fields` and `test_otel_service_name_names_the_service_everywhere`. The per-signal protocol fallback and `OTEL_SDK_DISABLED` are in [`test_otel_logs_from_env.py`](https://github.com/Vitaee/FastapiObserver/blob/v2.4.0/tests/test_otel_logs_from_env.py) and [`test_otel_metrics_from_env.py`](https://github.com/Vitaee/FastapiObserver/blob/v2.4.0/tests/test_otel_metrics_from_env.py), and the warning in `test_retired_settings_are_reported_with_their_replacements` in [`test_sinks.py`](https://github.com/Vitaee/FastapiObserver/blob/main/tests/test_sinks.py).
+- **Typos:** of 22 made-up misspellings of the settings, 18 were matched to the right one, and none of 25 names that other software could use.
 - **The leak:** before this change, `_RuntimeControlEnvSettings().path` returned the process's `PATH`.
 
 ## What it cost

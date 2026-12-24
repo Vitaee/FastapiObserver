@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import NoDecode, SettingsConfigDict
@@ -28,6 +29,9 @@ class ObservabilitySettings(InternalSettingsBase):
     # matching them bare: `log_level` is read from OBS_LOG_LEVEL, never LOG_LEVEL.
     model_config = SettingsConfigDict(
         extra="ignore", case_sensitive=False, populate_by_name=True, env_prefix="OBS_"
+    )
+    _empty_lists: ClassVar[frozenset[str]] = frozenset(
+        {"OBS_METRICS_EXCLUDE_PATHS", "OBS_OTEL_EXCLUDED_URLS"}
     )
 
     # --- identity ---
@@ -171,9 +175,7 @@ class ObservabilitySettings(InternalSettingsBase):
 
     @field_validator("metrics_exclude_paths")
     @classmethod
-    def _normalize_metrics_exclude_paths(
-        cls, value: tuple[str, ...]
-    ) -> tuple[str, ...]:
+    def _normalize_exclude_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(normalize_path(path, default="/") for path in value)
 
     @field_validator("otel_excluded_urls", mode="before")
@@ -255,10 +257,37 @@ def retired_env_vars() -> dict[str, str]:
     }
 
 
+def misspelled_env_vars(*also_read: str) -> dict[str, str]:
+    """The ``OBS_*`` variables that nothing reads, each with the name it resembles.
+
+    Other software uses the prefix too, so a name that resembles none is left alone.
+    """
+    known = {"OBS_PROFILE", *also_read}
+    known.update(name for name in _names_read(InternalSettingsBase) if name.startswith("OBS_"))
+    return {
+        name: resembled[0]
+        for name in os.environ
+        if name.upper().startswith("OBS_")
+        and name.upper() not in known
+        and (resembled := difflib.get_close_matches(name.upper(), known, n=1, cutoff=0.9))
+    }
+
+
+def _names_read(model: type[InternalSettingsBase]) -> set[str]:
+    """The variables that *model*, and the models derived from it, are read from."""
+    prefix = model.model_config.get("env_prefix", "")
+    names = {f"{prefix}{name}".upper() for name in model.model_fields}
+    for field in model.model_fields.values():
+        alias = field.validation_alias
+        names.update(map(str, alias.choices if isinstance(alias, AliasChoices) else [alias]))
+    return names.union(*map(_names_read, model.__subclasses__()))
+
+
 __all__ = [
     "ObservabilitySettings",
     "DEFAULT_METRICS_EXCLUDE_PATHS",
     "MetricsFormat",
     "LogQueueOverflowPolicy",
+    "misspelled_env_vars",
     "retired_env_vars",
 ]

@@ -1,12 +1,73 @@
 from __future__ import annotations
 
-import pytest
-from pydantic import ValidationError
+import logging
+from typing import Any
 
-from fastapiobserver.config import ObservabilitySettings
+import pytest
+from fastapi import FastAPI
+from pydantic import AliasChoices, ValidationError
+
+from fastapiobserver import install_observability
+from fastapiobserver.config import ObservabilitySettings, misspelled_env_vars
 from fastapiobserver.control_plane import RuntimeControlSettings
 from fastapiobserver.otel import OTelLogsSettings, OTelMetricsSettings, OTelSettings
 from fastapiobserver.security import SecurityPolicy, TrustedProxyPolicy
+
+_READ_FROM_ENV = (
+    ObservabilitySettings, SecurityPolicy, TrustedProxyPolicy, RuntimeControlSettings,
+    OTelSettings, OTelLogsSettings, OTelMetricsSettings,
+)
+_EMPTY_LISTS = {
+    "OBS_METRICS_EXCLUDE_PATHS": (ObservabilitySettings, "metrics_exclude_paths"),
+    "OBS_OTEL_EXCLUDED_URLS": (ObservabilitySettings, "otel_excluded_urls"),
+    "OBS_HEADER_ALLOWLIST": (SecurityPolicy, "header_allowlist"),
+    "OBS_EVENT_KEY_ALLOWLIST": (SecurityPolicy, "event_key_allowlist"),
+    "OBS_BODY_CAPTURE_MEDIA_TYPES": (SecurityPolicy, "body_capture_media_types"),
+}
+
+
+def _variables_read() -> set[str]:
+    names: set[str] = set()
+    for model in _READ_FROM_ENV:
+        env_model = (
+            model if model is ObservabilitySettings else model._env_settings_class()
+        )
+        for field in env_model.model_fields.values():
+            alias = field.validation_alias
+            names.update(alias.choices if isinstance(alias, AliasChoices) else [alias])
+    return names
+
+
+def test_an_empty_variable_counts_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    variables = _variables_read()
+    for name in variables:
+        monkeypatch.delenv(name, raising=False)
+    unset = [model.from_env() for model in _READ_FROM_ENV]
+
+    for name in variables - _EMPTY_LISTS.keys():
+        monkeypatch.setenv(name, "")
+    assert [model.from_env() for model in _READ_FROM_ENV] == unset
+
+
+@pytest.mark.parametrize("name", _EMPTY_LISTS)
+def test_an_empty_list_variable_is_an_empty_list(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    model, field = _EMPTY_LISTS[name]
+    monkeypatch.setenv(name, "")
+    assert getattr(model.from_env(), field) == ()
+
+
+def test_an_empty_variable_leaves_its_alternative_in_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OBS_SERVICE_NAME", "")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "payments-api")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+
+    assert ObservabilitySettings.from_env().service == "payments-api"
+    assert OTelSettings.from_env().protocol == "http/protobuf"
 
 
 def test_observability_settings_normalize_values() -> None:
@@ -159,6 +220,129 @@ def test_signal_protocol_falls_back_to_the_shared_one(
     assert settings_class.from_env().protocol == "grpc"
 
 
+@pytest.mark.parametrize(
+    ("settings_class", "field", "variable", "value"),
+    [
+        (OTelSettings, "enabled", "OTEL_SDK_DISABLED", "maybe"),
+        (OTelSettings, "protocol", "OTEL_EXPORTER_OTLP_PROTOCOL", "udp"),
+        (OTelSettings, "trace_sampling_ratio", "OTEL_TRACES_SAMPLER_ARG", "2"),
+        (OTelSettings, "trace_sampling_ratio", "OTEL_TRACES_SAMPLER_ARG", "nan"),
+        # What OpenTelemetry's remote sampler takes.
+        (OTelSettings, "trace_sampling_ratio", "OTEL_TRACES_SAMPLER_ARG", "endpoint=http://jaeger"),
+        (OTelMetricsSettings, "export_interval_millis", "OTEL_METRIC_EXPORT_INTERVAL", "30s"),
+        (OTelMetricsSettings, "export_interval_millis", "OTEL_METRIC_EXPORT_INTERVAL", "0"),
+    ],
+)
+def test_an_opentelemetry_value_that_cant_be_used_counts_as_unset(
+    clean_otel_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    settings_class: type[OTelSettings] | type[OTelMetricsSettings],
+    field: str,
+    variable: str,
+    value: str,
+) -> None:
+    unset = getattr(settings_class.from_env(), field)
+    monkeypatch.setenv(variable, value)
+
+    settings = settings_class.from_env()
+
+    assert getattr(settings, field) == unset
+    assert list(settings._invalid_env_vars) == [variable]
+
+
+def test_an_unusable_protocol_for_one_signal_leaves_the_shared_one_in_effect(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+
+    assert OTelLogsSettings.from_env().protocol == "http/protobuf"
+
+
+def test_otlp_over_http_in_json_is_sent_as_protobuf(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+
+    settings = OTelMetricsSettings.from_env()
+
+    assert settings.protocol == "http/protobuf"
+    assert settings._invalid_env_vars == {}
+
+
+def test_malformed_resource_attributes_are_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "OTEL_RESOURCE_ATTRIBUTES", "team=orders,broken,=x,deployment.environment.name=prod"
+    )
+
+    assert OTelSettings.from_env().extra_resource_attributes == {
+        "team": "orders",
+        "deployment.environment.name": "prod",
+    }
+
+
+def test_a_value_of_the_librarys_own_that_cant_be_used_stops_the_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OBS_OTEL_ENABLED", "maybe")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "2")
+
+    with pytest.raises(ValidationError, match="OBS_OTEL_ENABLED"):
+        OTelSettings.from_env()
+
+
+def _startup_warnings(caplog: pytest.LogCaptureFixture) -> dict[str, dict[str, Any]]:
+    with caplog.at_level(logging.WARNING, logger="fastapiobserver"):
+        install_observability(FastAPI())
+    return {r.message: r.event for r in caplog.records if r.name == "fastapiobserver.fastapi"}
+
+
+def test_settings_that_do_nothing_are_named_at_startup(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OBS_LOG_LEVL", "DEBUG")
+    monkeypatch.setenv("OBS_OTEL_LOGS_ENABLED", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "udp")
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "30s")  # metrics are off, so no matter
+    monkeypatch.setenv("OBS_TRUSTED_CIDRS", "10.0.0.0/8, 10.0.0.0/33, my-proxy")
+
+    warnings = _startup_warnings(caplog)
+
+    assert warnings["observability.settings_misspelled"]["did_you_mean"] == {
+        "OBS_LOG_LEVL": "OBS_LOG_LEVEL"
+    }
+    assert list(warnings["observability.settings_invalid"]["variables"]) == [
+        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"
+    ]
+    assert warnings["observability.trusted_cidrs_invalid"]["invalid"] == [
+        "10.0.0.0/33", "my-proxy",
+    ]
+    assert warnings["observability.otel_logs_not_exported"]["logs_mode"] == "local_json"
+
+
+def test_settings_that_take_effect_are_not_warned_about(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("obs_log_level", "WARNING")  # names match in any case
+    monkeypatch.setenv("OBS_ENDPOINT", "https://storage.example.com")  # other software's
+    monkeypatch.setenv("OBS_RUNTIME_CONTROL_TOKEN_ENV_VARS", "x")
+    monkeypatch.setenv("OBS_RUNTIME_CONTROL_TOKEN_ENV_VAR", "OBS_RUNTIME_CONTROL_TOKEN_ENV_VARS")
+
+    assert _startup_warnings(caplog) == {}
+
+
+def test_a_subclass_of_the_settings_can_read_variables_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class AppSettings(ObservabilitySettings):
+        log_levels: str = ""  # read from OBS_LOG_LEVELS
+
+    monkeypatch.setenv("OBS_LOG_LEVELS", "sql=DEBUG")
+
+    assert AppSettings().log_levels == "sql=DEBUG"
+    assert misspelled_env_vars() == {}
+
+
 def test_otel_logs_settings_from_env(
     clean_otel_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -186,15 +370,16 @@ def test_otel_metrics_settings_from_env(
     assert defaults.export_interval_millis == 60_000
 
     monkeypatch.setenv("OBS_OTEL_METRICS_ENABLED", "true")
-    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "5000")
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "500")
     settings = OTelMetricsSettings.from_env()
     assert settings.enabled is True
-    assert settings.export_interval_millis == 5000
+    assert settings.export_interval_millis == 500
 
 
-def test_otel_settings_reject_invalid_protocol() -> None:
-    with pytest.raises(ValidationError, match="Invalid OTel protocol"):
-        OTelSettings(enabled=True, protocol="udp")  # type: ignore[arg-type]
+@pytest.mark.parametrize("settings_class", [OTelSettings, OTelLogsSettings, OTelMetricsSettings])
+def test_an_invalid_protocol_in_code_is_rejected(settings_class: Any) -> None:
+    with pytest.raises(ValidationError, match="'grpc' or 'http/protobuf'"):
+        settings_class(enabled=True, protocol="udp")
 
 
 def test_runtime_control_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,12 +395,13 @@ def test_runtime_control_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.parametrize("value", ["/health,/ready", '["/health", "/ready"]'])
+@pytest.mark.parametrize("field", ["metrics_exclude_paths"])
 def test_list_settings_read_csv_or_json_from_env(
-    monkeypatch: pytest.MonkeyPatch, value: str
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
 ) -> None:
-    monkeypatch.setenv("OBS_METRICS_EXCLUDE_PATHS", value)
+    monkeypatch.setenv(f"OBS_{field.upper()}", value)
 
-    assert ObservabilitySettings().metrics_exclude_paths == ("/health", "/ready")
+    assert getattr(ObservabilitySettings(), field) == ("/health", "/ready")
 
 
 @pytest.mark.parametrize("value", ["", "[]"])
@@ -231,6 +417,7 @@ def test_settings_ignore_variables_named_like_their_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for name, value in {
+        "AUTH_MODE": "oauth",
         "ENABLED": "true",
         "PATH": "/usr/bin",
         "PROTOCOL": "http/protobuf",

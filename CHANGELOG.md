@@ -4,12 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Startup warnings for settings that would silently do nothing. `observability.settings_misspelled` names an `OBS_*` variable that nothing reads and the setting it resembles, such as `OBS_LOG_LEVEL` for `OBS_LOG_LEVL`. `observability.trusted_cidrs_invalid` names the entries of `OBS_TRUSTED_CIDRS` that aren't networks. `observability.otel_logs_not_exported` says that `OBS_OTEL_LOGS_ENABLED=true` exports nothing, because `OBS_OTEL_LOGS_MODE` is still `local_json` or the `[otel]` extra is missing.
+- `observability.profile_unknown`: a startup warning when `OBS_PROFILE` names no known profile. `OBS_PROFILE=prod` used to apply nothing, not even the `strict` redaction preset, without a word.
+
 ### Changed
 - `OBS_REDACTED_FIELDS` and `OBS_REDACTED_HEADERS` add names to the built-in or preset list instead of replacing it. Before, `OBS_REDACTED_FIELDS=ssn` left passwords and tokens visible. `SecurityPolicy(redacted_fields=...)` in code still sets the exact list.
 - The default logging pipeline sets the `httpx` and `httpx2` loggers to `WARNING`, unless the application gave them a level. They log the full URL of every call at `INFO`, and its path or query can hold a key. `logging.getLogger("httpx").setLevel(logging.INFO)` brings the lines back.
+- An empty environment variable counts as unset, as the OpenTelemetry specification asks. Before, an empty number, switch or choice such as `OBS_LOG_SAMPLE_RATE=` stopped the app at startup, and an empty `OBS_SERVICE_NAME` hid `OTEL_SERVICE_NAME`. The profile's default applies too, so an empty `OBS_REDACTION_PRESET` no longer turns off the `strict` preset of `OBS_PROFILE=production`. Five lists where empty means an empty list keep that meaning; the configuration guide names them.
+- `client_ip` is logged without a port, and as `203.0.113.7` instead of `::ffff:203.0.113.7` when an IPv4 client reaches a server that listens on IPv6.
+- `OTelLogsSettings` and `OTelMetricsSettings` reject an unknown `protocol` in code, as `OTelSettings` does. They used gRPC instead, without a word.
 
 ### Fixed
 - An exception message or stack trace longer than 32 KiB loses its middle, with `... [N characters cut] ...` in its place. A failed response with 5,000 items wrote a 1.5 MB line; Loki discards lines over 256 KB by default.
+- An app with an `AUTH_MODE` variable of its own starts. The library read it as a control plane setting, and any value but `token` stopped the app, even with the control plane off.
+- An `OTEL_*` variable with a value the library can't use no longer stops the app. `OTEL_METRIC_EXPORT_INTERVAL=30s`, a malformed pair in `OTEL_RESOURCE_ATTRIBUTES` or the argument of a sampler that the library doesn't have was enough, even with all export off. Such a value counts as unset, as the OpenTelemetry specification asks, and `observability.settings_invalid` names it when it matters. Export intervals under a second are used, and `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` is sent as `http/protobuf` instead of over gRPC.
+- The request ID of a proxy on the same host is accepted with Uvicorn's default flags. Uvicorn puts the client's address in place of the proxy's, so the library took the request for one from an unknown address and made up another ID.
+- Trusted proxies are recognized when the server listens on IPv6, where `10.0.0.5` arrives as `::ffff:10.0.0.5`. Before, their request IDs were dropped and `client_ip` was the proxy's address. They are also recognized in an `X-Forwarded-For` with ports, as Azure Application Gateway sends it, where `client_ip` could be the proxy's address too.
 
 ### Security
 - The query string of a database URL, which can hold a password, as SQL Server's `odbc_connect` does, is no longer in the `engine` label of the pool metrics, the `db.pool_exhausted` warning or the `db_tracing.instrumented` line. Engines whose URLs are otherwise the same now share one series, which adds up their pools. Two engines with the same URL used to give two conflicting series.
