@@ -25,7 +25,10 @@ from .metrics import (
     collapse_dynamic_segments,
     mount_backend_metrics_endpoint,
 )
-from .middleware import RequestLoggingMiddleware
+from .middleware.request_logging import (
+    RequestLoggingMiddleware,
+    install_error_response_observer,
+)
 from .middleware.validation import install_validation_error_observer
 from .otel import (
     OTelLogsSettings,
@@ -437,6 +440,8 @@ def _setup_request_middleware(
         metrics_backend=metrics_backend,
         configure_logging=configure_logging,
     )
+    install_error_response_observer(app)
+
 
 def _get_runtime_state(app: FastAPI) -> ObservabilityRuntimeState | None:
     return getattr(app.state, "_observability_state", None)

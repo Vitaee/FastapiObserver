@@ -14,4 +14,7 @@ def test_released_public_interface_and_fastapi_output():
     probe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(probe)
     expected = json.loads((root / "tests/fixtures/compatibility-2.2.1.json").read_text())
+    # 2.2.1 did not see the 500 response that Starlette sends for an unhandled exception.
+    [failed] = [r for r in expected["fastapi_records"] if r["message"] == "request.failed"]
+    failed["event"]["response_completed"] = True
     assert probe.snapshot() == expected

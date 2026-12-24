@@ -72,7 +72,7 @@ These diagrams show the default logging pipeline. For `configure_logging=False`,
 3. Metrics backend and `/metrics` endpoint when metrics are enabled.
 4. OTel tracing setup when OTel is enabled.
 5. Optional OTel metrics setup, and OTel logs when enabled with library-owned logging.
-6. Request logging middleware with correlation, body-capture controls and context cleanup.
+6. Request logging middleware with correlation, body-capture controls and context cleanup, and an outer layer that completes a request whose error response is sent outside it ([decision 0020](decisions/0020-complete-failed-requests-outside-the-stack.md)).
 7. Runtime control endpoint when runtime control is enabled.
 8. A lifespan hook that runs diagnostic watchers, discovers routes to leave out of [metrics](configuration.md#metrics) and traces, and flushes library-managed logging and the OTel providers it uses when the app stops.
 

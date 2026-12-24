@@ -16,6 +16,10 @@ contract tests: `ObservabilitySettings.slow_query_ms`, `http.route`, `observatio
 `log_sampling`, `response_bytes`, `response_start_ms`, `first_body_ms` and
 `stream_duration_ms`.
 
+One outcome differs on purpose, and the test says so: `response_completed` is now
+`true` for the exception record. 2.2.1 did not see the 500 response that Starlette
+sends. See [decision 0020](decisions/0020-complete-failed-requests-outside-the-stack.md).
+
 To reproduce the baseline without importing the current source:
 
 ```bash

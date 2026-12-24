@@ -52,7 +52,7 @@ Request middleware emits one primary event per HTTP request or WebSocket session
 | `request.completed` | `INFO` | Successful HTTP response (`< 400`) |
 | `request.client_error` | `WARNING` | Client-side HTTP errors (`4xx`) |
 | `request.server_error` | `ERROR` | Server-side HTTP errors (`5xx` without exception) |
-| `request.failed` | `ERROR` + traceback | Unhandled exception in HTTP request path |
+| `request.failed` | `ERROR` + traceback | Unhandled exception in HTTP request path. `status_code` is what the client got, also from your app's own `Exception` handler |
 | `request.cancelled` | `WARNING` | Cancelled before completion (`status_code` is `499` if no response started) |
 | `request.client_disconnected` | `WARNING` | Application received `http.disconnect` before response completion and ran on (`after_disconnect_ms` and `after_disconnect_calls` report wasted work). See [servers](servers.md) |
 | `websocket.closed` | `INFO` | Accepted WebSocket closed by either side, including a client disconnect the handler does not catch (`close_code`, `messages_sent`, `messages_received`, `bytes_sent`, `bytes_received`) |

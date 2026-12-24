@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from contextvars import Context, copy_context
+from dataclasses import dataclass
+from functools import partial
+from types import TracebackType
+from typing import Any, Callable
 
 from anyio import get_cancelled_exc_class
+from starlette.applications import Starlette
+from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
@@ -38,6 +44,8 @@ _HTTP_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
 )
 _CONTEXT_FILTERS = (RequestIdFilter(), TraceContextFilter(), LogSamplingFilter())
+# Where ErrorResponseObserver takes over failed requests, in the ASGI scope.
+_UNANSWERED_KEY = "fastapiobserver.unanswered"
 
 
 def _ws_frame_bytes(message: Message) -> int:
@@ -77,6 +85,50 @@ def _attach_state_fields(
         if request_state.gc_pause_seconds is not None:
             event["gc_pause_ms"] = round(request_state.gc_pause_seconds * 1000)
         event.update(request_state.summarize_calls())
+
+
+@dataclass(slots=True, eq=False)
+class _Exchange:
+    """An HTTP request and its response, as far as they went."""
+
+    scope: Scope
+    method: str
+    path: str
+    client_ip: str | None
+    request_id: str
+    state: RequestState
+    request_body: _BodyCapture
+    response_body: _BodyCapture
+    start: float
+    status_code: int = 500
+    has_trailers: bool = False
+    response_started: float | None = None
+    first_body: float | None = None
+    response_finished: float | None = None
+    response_bytes: int = 0
+    disconnected_at: float | None = None
+    cancelled: bool = False
+    error: Exception | None = None
+    traceback: TracebackType | None = None  # without the frames outside the middleware
+    # What to log it in, for a request that ErrorResponseObserver took over.
+    context: Context | None = None
+
+
+@dataclass(slots=True, eq=False)
+class _Session:
+    """A WebSocket session, as far as it went."""
+
+    scope: Scope
+    client_ip: str | None
+    state: RequestState
+    start: float
+    accepted: bool = False
+    close_code: int | None = None
+    messages_received: int = 0
+    messages_sent: int = 0
+    bytes_received: int = 0
+    bytes_sent: int = 0
+    error: Exception | None = None
 
 
 class RequestLoggingMiddleware:
@@ -119,335 +171,304 @@ class RequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        start = time.perf_counter()
-        raw_headers = scope.get("headers", [])
-        client_ip, trusted_source = self.ip_resolver.resolve(scope, raw_headers)
-        request_id, request_state = self.context_manager.initialize(
-            scope, raw_headers, trusted_source
-        )
-        request_state.observer_logging = self.configure_logging
-
-        path = scope.get("path", "")
-        method = scope.get("method", "UNKNOWN")
-        status_code = 500
-        captured_error: Exception | None = None
-        request_body_enabled = self.security_policy.log_request_body and is_body_capturable(
-            _get_header(raw_headers, b"content-type"),
-            self.security_policy,
-        )
-        request_body_capture = _BodyCapture(
-            enabled=request_body_enabled,
-            max_length=self.security_policy.max_body_length,
-        )
-        response_body_capture = _BodyCapture(
-            enabled=self.security_policy.log_response_body,
-            max_length=self.security_policy.max_body_length,
-        )
-        had_error = False
-        cancelled = False
-        response_started: float | None = None
-        first_body: float | None = None
-        response_finished: float | None = None
-        response_trailers = False
-        response_bytes = 0
-        disconnected_at: float | None = None
-
-        async def receive_wrapper() -> Message:
-            nonlocal disconnected_at
-            message = await receive()
-            if (message["type"] == "http.disconnect" and disconnected_at is None
-                    and response_finished is None):
-                disconnected_at = time.perf_counter()
-                request_state.disconnected = True
-            request_body_capture.capture_from_message(message, "http.request")
-            return message
-
-        async def send_wrapper(message: Message) -> None:
-            nonlocal status_code, response_started, first_body, response_finished
-            nonlocal response_trailers, response_bytes
-            if message["type"] == "http.response.start":
-                status_code = int(message.get("status", 500))
-                response_trailers = bool(message.get("trailers", False))
-                resp_headers = message.get("headers", [])
-                if self.security_policy.log_response_body:
-                    response_content_type = _get_header(resp_headers, b"content-type")
-                    response_body_capture.set_enabled(
-                        is_body_capturable(response_content_type, self.security_policy)
-                    )
-                updated_headers = _upsert_header(
-                    resp_headers,
-                    self.settings.response_request_id_header,
-                    request_id,
-                )
-                message = dict(message)
-                message["headers"] = updated_headers
-
-            response_body_capture.capture_from_message(message, "http.response.body")
-            if (message["type"] == "http.response.body" and not message.get("more_body", False)
-                    and request_state.span is not None):
-                # ASGI tracing may end its server span inside send(final_body).
-                self._report_repeated_statement(method, "", request_state, warn=False)
-            await send(message)
-            if message["type"] == "http.response.start":
-                response_started = time.perf_counter()
-            if message["type"] == "http.response.body":
-                response_bytes += len(message.get("body", b""))
-            first_chunk = (
-                first_body is None and message["type"] == "http.response.body"
-                and bool(message.get("body"))
-            )
-            finished = (
-                message["type"] == "http.response.body"
-                and not message.get("more_body", False)
-                and not response_trailers
-            ) or (
-                message["type"] == "http.response.trailers"
-                and not message.get("more_trailers", False)
-            )
-            if first_chunk or (finished and response_finished is None):
-                sent_at = time.perf_counter()
-                if first_chunk:
-                    first_body = sent_at
-            if finished and response_finished is None:
-                response_finished = sent_at
-                self._observe_response(
-                    scope, method, status_code, response_finished - start, request_state
-                )
-
+        unanswered = scope.get(_UNANSWERED_KEY)
+        if unanswered:
+            # A middleware outside this one caught the failure and tries again.
+            _finish_all(unanswered)
+        exchange = self._begin(scope)
         try:
             check_pools()
             await self.app(
                 scope,
-                receive_wrapper,
-                send_wrapper,
+                partial(self._receive, exchange, receive),
+                partial(self._send, exchange, send),
             )
         except Exception as exc:
-            had_error = True
-            captured_error = exc
-            if response_started is None:
-                status_code = 500
+            exchange.error = exc
+            exchange.traceback = exc.__traceback__
+            if exchange.response_started is None:
+                exchange.status_code = 500
+                if unanswered is not None:
+                    exchange.context = copy_context()
+                    unanswered.append((self, exchange))
             raise
         except get_cancelled_exc_class():
             # The client left, the server is shutting down or a timeout fired.
             # Not a server error: without a response, use nginx's 499.
-            cancelled = True
-            if response_started is None:
-                status_code = 499
+            exchange.cancelled = True
+            if exchange.response_started is None:
+                exchange.status_code = 499
             raise
         finally:
-            try:
-                if disconnected_at is not None and response_started is None and not had_error:
-                    status_code = 499
-                self._finalize_request(
-                    scope=scope,
-                    start=start,
-                    method=method,
-                    path=path,
-                    client_ip=client_ip,
-                    status_code=status_code,
-                    request_body_capture=request_body_capture,
-                    response_body_capture=response_body_capture,
-                    captured_error=captured_error,
-                    had_error=had_error,
-                    cancelled=cancelled,
-                    response_started=response_started,
-                    first_body=first_body,
-                    response_finished=response_finished,
-                    response_bytes=response_bytes,
-                    disconnected_at=disconnected_at,
-                    request_state=request_state,
-                )
-            finally:
-                self.context_manager.cleanup(request_state)
+            if exchange.context is None:
+                self._finish(exchange)
 
-    def _finalize_request(
-        self,
-        scope: Scope,
-        start: float,
-        method: str,
-        path: str,
-        client_ip: str | None,
-        status_code: int,
-        request_body_capture: _BodyCapture,
-        response_body_capture: _BodyCapture,
-        captured_error: Exception | None,
-        had_error: bool,
-        cancelled: bool,
-        response_started: float | None,
-        first_body: float | None,
-        response_finished: float | None,
-        response_bytes: int,
-        disconnected_at: float | None,
-        request_state: RequestState,
-    ) -> None:
+    def _begin(self, scope: Scope) -> _Exchange:
+        start = time.perf_counter()
+        policy = self.security_policy
+        raw_headers = scope.get("headers", [])
+        client_ip, trusted_source = self.ip_resolver.resolve(scope, raw_headers)
+        request_id, state = self.context_manager.initialize(scope, raw_headers, trusted_source)
+        state.observer_logging = self.configure_logging
+        return _Exchange(
+            scope=scope,
+            method=scope.get("method", "UNKNOWN"),
+            path=scope.get("path", ""),
+            client_ip=client_ip,
+            request_id=request_id,
+            state=state,
+            request_body=_BodyCapture(
+                enabled=policy.log_request_body
+                and is_body_capturable(_get_header(raw_headers, b"content-type"), policy),
+                max_length=policy.max_body_length,
+            ),
+            response_body=_BodyCapture(
+                enabled=policy.log_response_body, max_length=policy.max_body_length
+            ),
+            start=start,
+        )
+
+    async def _receive(self, exchange: _Exchange, receive: Receive) -> Message:
+        message = await receive()
+        if (message["type"] == "http.disconnect" and exchange.disconnected_at is None
+                and exchange.response_finished is None):
+            exchange.disconnected_at = time.perf_counter()
+            exchange.state.disconnected = True
+        exchange.request_body.capture_from_message(message, "http.request")
+        return message
+
+    async def _send(self, exchange: _Exchange, send: Send, message: Message) -> None:
+        message_type = message["type"]
+        if message_type == "http.response.start":
+            exchange.status_code = int(message.get("status", 500))
+            exchange.has_trailers = bool(message.get("trailers", False))
+            headers = message.get("headers", [])
+            if self.security_policy.log_response_body:
+                content_type = _get_header(headers, b"content-type")
+                exchange.response_body.set_enabled(
+                    is_body_capturable(content_type, self.security_policy)
+                )
+            message = dict(message)
+            message["headers"] = _upsert_header(
+                headers, self.settings.response_request_id_header, exchange.request_id
+            )
+            await send(message)
+            exchange.response_started = time.perf_counter()
+            return
+
+        is_body = message_type == "http.response.body"
+        last_body = is_body and not message.get("more_body", False)
+        exchange.response_body.capture_from_message(message, "http.response.body")
+        if last_body and exchange.state.span is not None:
+            # ASGI tracing may end its server span inside send(final_body).
+            self._report_repeated_statement(exchange.method, "", exchange.state, warn=False)
+        await send(message)
+
+        body = message.get("body", b"") if is_body else b""
+        exchange.response_bytes += len(body)
+        first_chunk = exchange.first_body is None and bool(body)
+        finished = exchange.response_finished is None and (
+            (last_body and not exchange.has_trailers)
+            or (
+                message_type == "http.response.trailers"
+                and not message.get("more_trailers", False)
+            )
+        )
+        if first_chunk or finished:
+            sent_at = time.perf_counter()
+            if first_chunk:
+                exchange.first_body = sent_at
+            if finished:
+                exchange.response_finished = sent_at
+                self._observe_response(exchange, sent_at - exchange.start)
+
+    def _finish(self, exchange: _Exchange) -> None:
+        try:
+            if exchange.context is None:
+                self._finalize_request(exchange)
+            else:
+                _run_in(exchange.context, self._finalize_request, exchange)
+        finally:
+            self.context_manager.cleanup(exchange.state)
+
+    def _finalize_request(self, exchange: _Exchange) -> None:
         app_finished = time.perf_counter()
-        _tag_pauses(request_state, start, app_finished)
+        start, state = exchange.start, exchange.state
+        disconnected_at, finished_at = exchange.disconnected_at, exchange.response_finished
+        if (disconnected_at is not None and exchange.response_started is None
+                and exchange.error is None):
+            exchange.status_code = 499
+        _tag_pauses(state, start, app_finished)
         app_duration_seconds = max(0.0, app_finished - start)
         duration_seconds = max(
-            0.0, (response_finished if response_finished is not None else app_finished) - start
+            0.0, (finished_at if finished_at is not None else app_finished) - start
         )
-        if had_error:
+        if exchange.error is not None:
             level, message = logging.ERROR, "request.failed"
-        elif cancelled:
+        elif exchange.cancelled:
             level, message = logging.WARNING, "request.cancelled"
         elif disconnected_at is not None:
             level, message = logging.WARNING, "request.client_disconnected"
-        elif status_code >= 500:
+        elif exchange.status_code >= 500:
             level, message = logging.ERROR, "request.server_error"
-        elif status_code >= 400:
+        elif exchange.status_code >= 400:
             level, message = logging.WARNING, "request.client_error"
         else:
             level, message = logging.INFO, "request.completed"
 
-        route_template = _extract_route_template(scope, request_state)
+        route_template = _extract_route_template(exchange.scope, state)
         failed = level >= logging.ERROR
         if failed or app_duration_seconds * 1000 >= self.settings.log_slow_request_ms:
             keep_request_logs(failed=failed)
         # Building and redacting the event is the costliest step; skip it when
         # the record would be dropped by the log level or sampling policy anyway.
         if self.logger.isEnabledFor(level) and (
-            self.logger.handlers or will_write_request_log(level, request_state)
+            self.logger.handlers or will_write_request_log(level, state)
         ):
             safe_event = self.event_builder.build(
-                method=method,
-                path=path,
-                status_code=status_code,
+                method=exchange.method,
+                path=exchange.path,
+                status_code=exchange.status_code,
                 duration_seconds=duration_seconds,
-                client_ip=client_ip,
-                request_body=request_body_capture.value,
-                response_body=response_body_capture.value,
-                error_type=_classify_error(status_code, captured_error),
-                exception=captured_error,
+                client_ip=exchange.client_ip,
+                request_body=exchange.request_body.value,
+                response_body=exchange.response_body.value,
+                error_type=_classify_error(exchange.status_code, exchange.error),
+                exception=exchange.error,
             )
             safe_event["app_duration_ms"] = round(app_duration_seconds * 1000, 3)
             safe_event["response_start_ms"] = (
-                round(max(0.0, response_started - start) * 1000, 3)
-                if response_started is not None else None
+                round(max(0.0, exchange.response_started - start) * 1000, 3)
+                if exchange.response_started is not None else None
             )
-            if first_body is None:
+            if exchange.first_body is None:
                 safe_event["first_body_ms"] = safe_event["stream_duration_ms"] = None
-            elif first_body == response_finished:
+            elif exchange.first_body == finished_at:
                 # A single successful body send already has its elapsed time.
                 safe_event["first_body_ms"] = safe_event["duration_ms"]
                 safe_event["stream_duration_ms"] = 0.0
             else:
-                safe_event["first_body_ms"] = round(max(0.0, first_body - start) * 1000, 3)
-                safe_event["stream_duration_ms"] = (
-                    round(max(0.0, response_finished - first_body) * 1000, 3)
-                    if response_finished is not None else None
+                safe_event["first_body_ms"] = round(
+                    max(0.0, exchange.first_body - start) * 1000, 3
                 )
-            safe_event["response_bytes"] = response_bytes
-            safe_event["response_completed"] = response_finished is not None
-            safe_event["cancelled"] = cancelled
+                safe_event["stream_duration_ms"] = (
+                    round(max(0.0, finished_at - exchange.first_body) * 1000, 3)
+                    if finished_at is not None else None
+                )
+            safe_event["response_bytes"] = exchange.response_bytes
+            safe_event["response_completed"] = finished_at is not None
+            safe_event["cancelled"] = exchange.cancelled
             safe_event["client_disconnected"] = disconnected_at is not None
             if disconnected_at is not None:
                 safe_event["after_disconnect_ms"] = round(
                     max(0.0, app_finished - disconnected_at) * 1000, 3
                 )
-            _attach_state_fields(safe_event, route_template, request_state)
+            _attach_state_fields(safe_event, route_template, state)
             self.logger.log(
                 level,
                 message,
-                exc_info=captured_error if had_error else None,
+                exc_info=(type(exchange.error), exchange.error, exchange.traceback)
+                if exchange.error is not None else None,
                 extra={"event": safe_event},
             )
 
-        metric_method = method if method in _HTTP_METHODS else "_OTHER"
-        self._emit_request_diagnostics(metric_method, route_template, request_state)
+        metric_method = exchange.method if exchange.method in _HTTP_METHODS else "_OTHER"
+        self._emit_request_diagnostics(metric_method, route_template, state)
 
-        if response_finished is None:
-            self._observe_response(scope, method, status_code, duration_seconds, request_state)
+        if finished_at is None:
+            self._observe_response(exchange, duration_seconds)
 
     async def _handle_websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
         start = time.perf_counter()
         raw_headers = scope.get("headers", [])
         client_ip, trusted_source = self.ip_resolver.resolve(scope, raw_headers)
-        _request_id, request_state = self.context_manager.initialize(
-            scope, raw_headers, trusted_source
-        )
-        request_state.observer_logging = self.configure_logging
+        _request_id, state = self.context_manager.initialize(scope, raw_headers, trusted_source)
+        state.observer_logging = self.configure_logging
         # OBS_LOG_SAMPLE_RATE is for requests. A session can stay open for hours,
         # and holding its lines until it closes would then drop them.
-        request_state.sampled = True
-        accepted = False
-        close_code: int | None = None
-        messages_received = messages_sent = bytes_received = bytes_sent = 0
-        captured_error: Exception | None = None
-
-        async def ws_receive() -> Message:
-            nonlocal close_code, messages_received, bytes_received
-            message = await receive()
-            msg_type = message["type"]
-            if msg_type == "websocket.receive":
-                messages_received += 1
-                bytes_received += _ws_frame_bytes(message)
-                request_state.forget_unrepeated_calls()
-            elif msg_type == "websocket.disconnect":
-                close_code = int(message.get("code") or 1000)
-                request_state.disconnected = True
-            return message
-
-        async def ws_send(message: Message) -> None:
-            nonlocal accepted, close_code, messages_sent, bytes_sent
-            await send(message)
-            msg_type = message["type"]
-            if msg_type == "websocket.accept":
-                accepted = True
-            elif msg_type == "websocket.send":
-                messages_sent += 1
-                bytes_sent += _ws_frame_bytes(message)
-                request_state.forget_unrepeated_calls()
-            elif msg_type == "websocket.close":
-                close_code = int(message.get("code") or 1000)
-
+        state.sampled = True
+        session = _Session(scope=scope, client_ip=client_ip, state=state, start=start)
         try:
             check_pools()
-            await self.app(scope, ws_receive, ws_send)
+            await self.app(
+                scope,
+                partial(self._receive_message, session, receive),
+                partial(self._send_message, session, send),
+            )
         except WebSocketDisconnect as exc:
             # The client left and the handler let that propagate, as the usual
             # receive loop does. That is how a session ends, not a failure of it.
-            if close_code is None:
-                close_code = exc.code
+            if session.close_code is None:
+                session.close_code = exc.code
             raise
         except Exception as exc:
-            captured_error = exc
-            if close_code is None:
-                close_code = 1006
+            session.error = exc
+            if session.close_code is None:
+                session.close_code = 1006
             raise
         finally:
             try:
-                finished = time.perf_counter()
-                # Cumulative process GC time spans a session's whole lifetime, so skip gc.pause.
-                _tag_pauses(request_state, start, finished, include_gc=False)
-                route_template = _extract_route_template(scope, request_state)
-                if captured_error is not None:
-                    level, msg = logging.ERROR, "websocket.failed"
-                    keep_request_logs(failed=True)
-                elif not accepted:
-                    level, msg = logging.WARNING, "websocket.rejected"
-                else:
-                    level, msg = logging.INFO, "websocket.closed"
-                if self.logger.isEnabledFor(level):
-                    event: dict[str, Any] = {
-                        "path": scope.get("path", ""),
-                        "client_ip": client_ip,
-                        "accepted": accepted,
-                        "close_code": (
-                            close_code if close_code is not None else (1000 if accepted else 403)
-                        ),
-                        "duration_ms": round(max(0.0, finished - start) * 1000, 3),
-                        "messages_received": messages_received,
-                        "messages_sent": messages_sent,
-                        "bytes_received": bytes_received,
-                        "bytes_sent": bytes_sent,
-                    }
-                    _attach_state_fields(event, route_template, request_state)
-                    self.logger.log(
-                        level, msg, exc_info=captured_error, extra={"event": event}
-                    )
-                self._emit_request_diagnostics("WS", route_template, request_state)
+                self._finalize_session(session)
             finally:
-                self.context_manager.cleanup(request_state)
+                self.context_manager.cleanup(state)
+
+    async def _receive_message(self, session: _Session, receive: Receive) -> Message:
+        message = await receive()
+        message_type = message["type"]
+        if message_type == "websocket.receive":
+            session.messages_received += 1
+            session.bytes_received += _ws_frame_bytes(message)
+            session.state.forget_unrepeated_calls()
+        elif message_type == "websocket.disconnect":
+            session.close_code = int(message.get("code") or 1000)
+            session.state.disconnected = True
+        return message
+
+    async def _send_message(self, session: _Session, send: Send, message: Message) -> None:
+        await send(message)
+        message_type = message["type"]
+        if message_type == "websocket.accept":
+            session.accepted = True
+        elif message_type == "websocket.send":
+            session.messages_sent += 1
+            session.bytes_sent += _ws_frame_bytes(message)
+            session.state.forget_unrepeated_calls()
+        elif message_type == "websocket.close":
+            session.close_code = int(message.get("code") or 1000)
+
+    def _finalize_session(self, session: _Session) -> None:
+        finished = time.perf_counter()
+        state = session.state
+        # Cumulative process GC time spans a session's whole lifetime, so skip gc.pause.
+        _tag_pauses(state, session.start, finished, include_gc=False)
+        route_template = _extract_route_template(session.scope, state)
+        if session.error is not None:
+            level, outcome = logging.ERROR, "failed"
+            keep_request_logs(failed=True)
+        elif not session.accepted:
+            level, outcome = logging.WARNING, "rejected"
+        else:
+            level, outcome = logging.INFO, "closed"
+        if self.logger.isEnabledFor(level):
+            close_code = session.close_code
+            if close_code is None:
+                close_code = 1000 if session.accepted else 403
+            event: dict[str, Any] = {
+                "path": session.scope.get("path", ""),
+                "client_ip": session.client_ip,
+                "accepted": session.accepted,
+                "close_code": close_code,
+                "duration_ms": round(max(0.0, finished - session.start) * 1000, 3),
+                "messages_received": session.messages_received,
+                "messages_sent": session.messages_sent,
+                "bytes_received": session.bytes_received,
+                "bytes_sent": session.bytes_sent,
+            }
+            _attach_state_fields(event, route_template, state)
+            self.logger.log(
+                level, f"websocket.{outcome}", exc_info=session.error, extra={"event": event}
+            )
+        self._emit_request_diagnostics("WS", route_template, state)
 
     def _emit_request_diagnostics(
         self, metric_method: str, route_template: str, request_state: RequestState
@@ -479,23 +500,19 @@ class RequestLoggingMiddleware:
         if request_state.gc_pause_seconds is not None:
             report_diagnostic("gc.pause")
 
-    def _observe_response(
-        self, scope: Scope, method: str, status_code: int, duration_seconds: float,
-        request_state: RequestState,
-    ) -> None:
+    def _observe_response(self, exchange: _Exchange, duration_seconds: float) -> None:
         if not isinstance(self.metrics_backend, NoopMetricsBackend):
-            metric_method = method if method in _HTTP_METHODS else "_OTHER"
             self.metrics_recorder.observe(
-                method=metric_method,
-                path=_extract_route_template(scope, request_state),
-                status_code=status_code,
+                method=exchange.method if exchange.method in _HTTP_METHODS else "_OTHER",
+                path=_extract_route_template(exchange.scope, exchange.state),
+                status_code=exchange.status_code,
                 duration_seconds=max(0.0, duration_seconds),
-                scope=scope,
+                scope=exchange.scope,
             )
         if _METRIC_HOOKS:
             self.metrics_recorder.emit_hooks(
-                scope=scope,
-                status_code=status_code,
+                scope=exchange.scope,
+                status_code=exchange.status_code,
                 duration_seconds=duration_seconds,
             )
 
@@ -552,4 +569,67 @@ class RequestLoggingMiddleware:
             extra={"event": {"method": method, "route": route, **details}},
         )
 
-__all__ = ["RequestLoggingMiddleware"]
+
+def _run_in(context: Context, function: Callable[..., None], *args: Any) -> None:
+    """Call *function* in *context*, and keep the context variables that it sets.
+
+    Sentry's logging handler sets one, to not report the same exception again when it
+    gets to the server.
+    """
+    before = context.copy()
+    context.run(function, *args)
+    for variable, value in context.items():
+        if variable not in before or before[variable] is not value:
+            variable.set(value)
+
+
+def _finish_all(unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]]) -> None:
+    while unanswered:
+        middleware, exchange = unanswered.pop(0)
+        middleware._finish(exchange)
+
+
+class ErrorResponseObserver:
+    """Completes the requests that failed without a response in
+    ``RequestLoggingMiddleware``.
+
+    What answers them is outside that middleware: ``ServerErrorMiddleware``, always
+    outermost, or an added one that catches the exception. So this wraps the whole
+    stack, for the request ID, log line and metrics to match what the client got.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]] = []
+        scope[_UNANSWERED_KEY] = unanswered
+
+        async def observed_send(message: Message) -> None:
+            forward = send
+            for middleware, exchange in unanswered:
+                forward = partial(middleware._send, exchange, forward)
+            await forward(message)
+
+        try:
+            await self.app(scope, receive, observed_send)
+        finally:
+            _finish_all(unanswered)
+
+
+def install_error_response_observer(app: Starlette) -> None:
+    """Wrap the middleware stack that *app* builds in an ``ErrorResponseObserver``."""
+    build_stack = app.build_middleware_stack
+
+    def build_middleware_stack() -> ASGIApp:
+        # OpenTelemetry's instrumentation skips an app whose outermost middleware
+        # isn't a ServerErrorMiddleware, so keep it one.
+        return ServerErrorMiddleware(ErrorResponseObserver(build_stack()))
+
+    app.build_middleware_stack = build_middleware_stack  # type: ignore[method-assign]
+
+
+__all__ = ["RequestLoggingMiddleware", "install_error_response_observer"]
