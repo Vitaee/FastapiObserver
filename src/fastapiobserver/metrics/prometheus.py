@@ -43,6 +43,9 @@ _COPY_INTERVAL_SECONDS = 5.0
 
 
 def _import_prometheus_client() -> Any:
+    if not _multiprocess_dir() and "prometheus_client" not in sys.modules:
+        # It takes a blank variable for the working directory, and writes files there.
+        os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
     try:
         import prometheus_client
     except ModuleNotFoundError as exc:

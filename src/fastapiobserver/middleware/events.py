@@ -5,7 +5,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 from starlette.types import Scope
 
-from ..logging.queueing import MAX_MESSAGE_CHARS
+from ..logging.snapshot import MAX_MESSAGE_CHARS
 from ..request_context import UNMATCHED_ROUTE, RequestState, get_request_state, route_template
 from ..routes import iter_routes
 from ..security import SecurityPolicy

@@ -129,7 +129,7 @@ def test_user_context_set_in_a_sync_endpoint_reaches_the_request_line() -> None:
 
 
 def test_unsampled_requests_write_only_warnings_unless_they_fail_or_are_slow() -> None:
-    settings = ObservabilitySettings(log_sample_rate=0.0, log_slow_request_ms=50)
+    settings = ObservabilitySettings(log_sample_rate=0.0, log_slow_request_ms=300)
     app = FastAPI()
     log = logging.getLogger("tests.sampling")
 
@@ -142,7 +142,7 @@ def test_unsampled_requests_write_only_warnings_unless_they_fail_or_are_slow() -
     @app.get("/slow")
     async def slow() -> dict[str, str]:
         log.info("slow detail")
-        await asyncio.sleep(0.06)
+        await asyncio.sleep(0.35)
         return {}
 
     @app.get("/fail")
@@ -183,7 +183,7 @@ def test_an_excluded_path_gets_a_request_line_only_when_something_is_wrong(
         app,
         ObservabilitySettings(
             log_exclude_paths=("/health", "/jobs/{job_id}", "/favicon.ico"),
-            log_slow_request_ms=100,
+            log_slow_request_ms=300,
         ),
         configure_logging=configure_logging,
         metrics_enabled=False,
@@ -192,7 +192,7 @@ def test_an_excluded_path_gets_a_request_line_only_when_something_is_wrong(
     with caplog.at_level(logging.INFO):
         for path in ("/health/", "/jobs/7", "/favicon.ico", "/healthcare"):
             client.get(path)
-        for query in ("status=404", "status=503", "wait=0.11"):
+        for query in ("status=404", "status=503", "wait=0.35"):
             client.get(f"/health/?{query}")
 
     lines = [record for record in caplog.records if record.message.startswith("request.")]
@@ -449,7 +449,7 @@ def test_slowest_query_is_reported_once_with_the_line_that_ran_it() -> None:
     engine = sqlalchemy.create_engine("sqlite://")
     sqlalchemy.event.listen(engine, "connect", lambda dbapi_conn, _: dbapi_conn.create_function(
         "sleep_ms", 1, lambda ms: time.sleep(ms / 1000) or 0))
-    slow = "SELECT sleep_ms(20)"
+    slow = "SELECT sleep_ms(120)"
     app = FastAPI()
 
     @app.get("/report")
@@ -459,7 +459,7 @@ def test_slowest_query_is_reported_once_with_the_line_that_ran_it() -> None:
             conn.execute(sqlalchemy.text(slow))
         return {}
 
-    settings = ObservabilitySettings(slow_query_ms=10)
+    settings = ObservabilitySettings(slow_query_ms=100)
     install_observability(app, settings, metrics_enabled=True, db_engine=engine)
     before = _counter("fastapiobserver_db_slow_query_total", route="/report")
     collector = capture_logs(settings)
@@ -472,7 +472,7 @@ def test_slowest_query_is_reported_once_with_the_line_that_ran_it() -> None:
     assert all("db.slow_query" in line["diagnostics"] for line in lines)
     [warning] = [p["event"] for p in collector.payloads if p["message"] == "db.slow_query"]
     assert _pop_location(warning) == ("report", "conn.execute(sqlalchemy.text(slow))")
-    assert warning.pop("duration_ms") >= 20
+    assert warning.pop("duration_ms") >= 120
     assert warning == {
         "method": "GET",
         "route": "/report",
@@ -499,7 +499,7 @@ def test_slow_query_threshold_follows_obs_slow_query_ms(
         dbapi_conn.create_function("fail_after_ms", 1, fail_after_ms)
 
     sqlalchemy.event.listen(engine, "connect", _register_sqlite_helpers)
-    slowest_sql = "SELECT sleep_ms(40)"
+    slowest_sql = "SELECT sleep_ms(150)"
 
     try:
         for threshold_ms, expect_slow in (("500", False), ("10", True)):
@@ -540,7 +540,7 @@ def test_slow_query_threshold_follows_obs_slow_query_ms(
                 assert warnings[0]["statement_fingerprint"] == sha256(
                     slowest_sql.encode()
                 ).hexdigest()
-                assert warnings[0]["duration_ms"] >= 40
+                assert warnings[0]["duration_ms"] >= 150
                 assert "diagnostics" not in completed[1]
             else:
                 assert all("diagnostics" not in item for item in completed)

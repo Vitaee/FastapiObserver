@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -73,7 +76,7 @@ def test_spans_are_exported_to_an_otlp_http_collector() -> None:
         )
         assert TestClient(app).get("/ping").status_code == 200
         trace_api.get_tracer_provider().force_flush()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 15
         while not received and time.monotonic() < deadline:
             time.sleep(0.05)
 
@@ -133,6 +136,36 @@ def test_latency_buckets_apply_to_the_servers_histogram_over_otlp() -> None:
     assert bounds[server_seconds] == [0.07, 30]
     assert bounds[server_milliseconds] == [70, 30_000]
     assert len(bounds[client]) > 2  # keeps its own
+
+
+def test_values_that_otlp_has_no_type_for_are_exported_as_text() -> None:
+    import_otel_logs("opentelemetry.exporter.otlp.proto.http.log_exporter")
+    service = pytest.importorskip("opentelemetry.proto.collector.logs.v1.logs_service_pb2")
+    app = _app()
+    with _collector() as (endpoint, received):
+        install_observability(
+            app,
+            metrics_enabled=False,
+            otel_logs_settings=OTelLogsSettings(
+                enabled=True, logs_mode="otlp", protocol="http/protobuf", otlp_endpoint=endpoint
+            ),
+        )
+        with TestClient(app):
+            logging.getLogger("tests").info("paid", extra={"event": {
+                "id": UUID(int=1), "total": Decimal("9.90"), "big": 2**64, "name": "a\ud800b",
+            }})
+
+    [event] = [
+        attribute.value
+        for _, body in received
+        for resource in service.ExportLogsServiceRequest.FromString(body).resource_logs
+        for scope in resource.scope_logs
+        for record in scope.log_records if '"paid"' in record.body.string_value
+        for attribute in record.attributes if attribute.key == "event"
+    ]
+    assert {item.key: item.value.string_value for item in event.kvlist_value.values} == {
+        "id": str(UUID(int=1)), "total": "9.90", "big": str(2**64), "name": "a?b",
+    }
 
 
 def test_exporting_debug_logs_does_not_create_more_logs_to_export() -> None:

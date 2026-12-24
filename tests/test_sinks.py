@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from fastapiobserver import ObservabilitySettings
+from fastapiobserver.logging import flush_logging, setup_logging
 from fastapiobserver.sinks import (
     RotatingFileSink,
     StdoutSink,
@@ -20,6 +21,8 @@ from fastapiobserver.sinks import (
     register_sink,
     unregister_sink,
 )
+from tests.helpers import Collector
+
 
 def test_stdout_sink() -> None:
     formatter = logging.Formatter()
@@ -130,6 +133,24 @@ def test_sink_registry_is_keyed_by_name() -> None:
     assert list(get_registered_sinks()) == ["stdout"]
     unregister_sink("stdout")
     assert get_registered_sinks() == {}
+
+
+def test_a_registered_sink_can_read_everything_a_record_holds() -> None:
+    collector = Collector()
+
+    class Sink:
+        name = "tests"
+
+        def create_handler(self, formatter: logging.Formatter) -> logging.Handler:
+            return collector
+
+    register_sink(Sink())
+    setup_logging(ObservabilitySettings())
+    logging.getLogger("tests").info("paid", extra={"order": {"id": 1}})
+    assert flush_logging()
+
+    [record] = collector.records
+    assert record.order == {"id": 1}  # type: ignore[attr-defined]
 
 
 def test_build_sink_handlers_adds_registered_sinks_to_the_configured_ones(tmp_path) -> None:

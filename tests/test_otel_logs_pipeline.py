@@ -13,6 +13,7 @@ import pytest
 from pydantic import SecretStr
 
 import fastapiobserver.fastapi as fastapi_module
+from fastapiobserver import StructuredJsonFormatter
 from fastapiobserver.fastapi import install_observability
 from fastapiobserver.otel import OTelLogsSettings
 from fastapiobserver.otel.logs import _SanitizingOTLPLogHandler
@@ -70,6 +71,27 @@ def test_sanitizing_otlp_handler_sanitizes_custom_attributes() -> None:
     assert getattr(record, "password") == "secret"
     record_event = getattr(record, "event")
     assert record_event["password"] == "secret"
+
+
+@pytest.mark.parametrize("own_formatter", [False, True])
+def test_a_hash_is_the_same_in_the_body_and_the_attributes(own_formatter: bool) -> None:
+    class Dump(logging.Formatter):  # one that leaves redaction to the handler
+        def format(self, record: logging.LogRecord) -> str:
+            return json.dumps({"event": getattr(record, "event")})
+
+    policy = SecurityPolicy(redaction_mode="hash", hash_key=SecretStr("test-key"))
+    collector = Collector()
+    handler = _SanitizingOTLPLogHandler(collector, security_policy=policy)
+    handler.setFormatter(
+        Dump() if own_formatter else StructuredJsonFormatter(ObservabilitySettings(), policy)
+    )
+
+    handler.emit(logging.makeLogRecord({"msg": "login", "event": {"password": "secret"}}))
+
+    [record] = collector.records
+    event = getattr(record, "event")
+    assert event["password"].startswith("hmac-sha256:")
+    assert json.loads(record.getMessage())["event"] == event
 
 
 @pytest.mark.parametrize(
@@ -226,6 +248,7 @@ def test_otlp_logs_strip_credentials_from_exceptions(
         "could not connect to postgresql://***:***@db/app"
     )
     assert "ConnectionError" in attributes["exception.stacktrace"]
+    assert "_error" not in attributes  # where the queue keeps it
     assert '"error"' in str(exported.body)
     assert "hunter2" not in str(exported.body) + str(attributes)
 
@@ -267,3 +290,26 @@ def test_otlp_logs_carry_the_trace_of_the_span_they_were_written_in(
     assert exported.trace_id == span.get_span_context().trace_id
     assert exported.span_id == span.get_span_context().span_id
     assert "_otel_span_context" not in (exported.attributes or {})
+
+
+@pytest.mark.parametrize("own", ["policy", "sanitizer", "class"])
+def test_a_body_that_another_formatter_writes_is_redacted_as_the_attributes_are(own: str) -> None:
+    class Formatter(StructuredJsonFormatter):
+        def _sanitize(self, payload: dict[str, Any]) -> dict[str, Any]:
+            return payload
+
+    exported, settings = Collector(), ObservabilitySettings()
+    policy = SecurityPolicy(redacted_fields=("iban",))
+    handler = _SanitizingOTLPLogHandler(exported, security_policy=policy)
+    handler.setFormatter({
+        "policy": StructuredJsonFormatter(settings, SecurityPolicy()),
+        "sanitizer": StructuredJsonFormatter(
+            settings, policy, sanitize_payload=lambda payload, _: payload
+        ),
+        "class": Formatter(settings, policy),
+    }[own])
+    record = logging.makeLogRecord({"msg": "paid", "event": {"iban": "DE99"}})
+    handler.emit(record)
+
+    [sent] = exported.records
+    assert json.loads(sent.getMessage())["event"] == {"iban": "***"}

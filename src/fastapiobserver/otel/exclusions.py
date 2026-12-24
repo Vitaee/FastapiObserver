@@ -36,47 +36,49 @@ def path_pattern(path: str) -> str:
 
 def uses_default_trace_exclusions(settings: ObservabilitySettings) -> bool:
     """True unless trace exclusions were set, in settings or OpenTelemetry's variables."""
-    return settings.otel_excluded_urls is None and not any(
-        name in os.environ for name in _OTEL_EXCLUDED_URLS_ENV_VARS
-    )
+    return settings.otel_excluded_urls is None and _otel_excluded_urls() is None
 
 
-def build_excluded_urls_csv(settings: ObservabilitySettings) -> str | None:
+def _otel_excluded_urls() -> str | None:
+    """OpenTelemetry's own variable. It would take a blank one for a list without URLs."""
+    values = (os.environ.get(name, "").strip() for name in _OTEL_EXCLUDED_URLS_ENV_VARS)
+    return next(filter(None, values), None)
+
+
+def build_excluded_urls_csv(settings: ObservabilitySettings) -> str:
     """The trace exclusions, as OpenTelemetry's comma-separated patterns.
 
     In order of precedence:
 
     1. ``otel_excluded_urls``, as given; empty means trace everything.
     2. OpenTelemetry's ``OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`` or
-       ``OTEL_PYTHON_EXCLUDED_URLS``: None, so OpenTelemetry reads them itself.
+       ``OTEL_PYTHON_EXCLUDED_URLS``, the first that isn't blank.
     3. The metrics path, ``metrics_exclude_paths`` and the control plane's path.
     """
     if settings.otel_excluded_urls is not None:
         return ",".join(settings.otel_excluded_urls)
-    if not uses_default_trace_exclusions(settings):
-        return None
+    otel_excluded_urls = _otel_excluded_urls()
+    if otel_excluded_urls is not None:
+        return otel_excluded_urls
     paths = {*settings.metrics_exclude_paths, settings.metrics_path, _CONTROL_PLANE_PATH}
     return ",".join(sorted(map(path_pattern, paths)))
 
 
 class NativeExclusions:
     """FastAPI's native ``exclude`` hook, with the URL patterns OpenTelemetry's
-    instrumentation uses: *csv*, or its environment variables when *csv* is None.
-    *also* is the application's own hook.
+    instrumentation uses. *also* is the application's own hook.
     """
 
     def __init__(
         self,
-        csv: str | None,
+        csv: str,
         trusted_proxy_policy: TrustedProxyPolicy,
         *,
         also: Callable[[MutableMapping[str, Any]], bool] | None = None,
     ) -> None:
-        from opentelemetry.util.http import get_excluded_urls, parse_excluded_urls
+        from opentelemetry.util.http import parse_excluded_urls
 
-        self.excluded_urls = (
-            parse_excluded_urls(csv) if csv is not None else get_excluded_urls("FASTAPI")
-        )
+        self.excluded_urls = parse_excluded_urls(csv)
         self.trusted_proxy_policy = trusted_proxy_policy
         self.also = also
 

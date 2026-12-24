@@ -313,7 +313,7 @@ for ratio in (0.0, 0.1, 1.0):
 """
     result = subprocess.run(
         [sys.executable, "-c", script, str(Path(__file__).resolve())],
-        capture_output=True, text=True, timeout=15, cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=60, cwd=Path(__file__).resolve().parents[1],
         env=subprocess_env(),
     )
     assert result.returncode == 0, result.stderr

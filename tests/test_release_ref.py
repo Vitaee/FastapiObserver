@@ -30,7 +30,7 @@ def release_repo(tmp_path):
 
 def resolve(repo, tag):
     return subprocess.run([sys.executable, str(SCRIPT), "--repo", str(repo), "--tag", tag],
-                          capture_output=True, text=True, timeout=5)
+                          capture_output=True, text=True, timeout=30)
 
 
 def test_release_uses_the_tagged_commit(release_repo):

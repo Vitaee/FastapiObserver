@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import weakref
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,7 +12,7 @@ from fastapiobserver.db_tracing import instrument_sqlalchemy, instrument_sqlalch
 
 @pytest.fixture(autouse=True)
 def _fresh_engine_registry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(db_tracing, "_ENGINES", [])
+    monkeypatch.setattr(db_tracing, "_ENGINES", weakref.WeakSet())
 
 
 def _engine() -> MagicMock:

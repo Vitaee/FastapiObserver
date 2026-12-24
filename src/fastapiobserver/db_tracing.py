@@ -25,6 +25,7 @@ Or for async engines::
 from __future__ import annotations
 
 import logging
+import weakref
 from typing import Any
 
 from .db_queries import count_queries
@@ -40,7 +41,7 @@ _DEFAULT_COMMENTER_OPTIONS: dict[str, bool] = {
 
 # OpenTelemetry's instrumentor is a singleton that ignores a second
 # ``instrument()`` call, so every call re-instruments all engines seen so far.
-_ENGINES: list[Any] = []
+_ENGINES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 _PACKAGE_HINT = "fastapi-observer[otel-sqlalchemy]"
 
@@ -82,10 +83,13 @@ def instrument_sqlalchemy(
     # Its spans aren't counted, so the queries come from SQLAlchemy's events.
     count_queries(engine)
 
-    if not any(known is engine for known in _ENGINES):
-        _ENGINES.append(engine)
     if instrumentor.is_instrumented_by_opentelemetry:
+        # Uninstrumenting also ends the tracing of engines that the application or
+        # `opentelemetry-instrument` instrumented, so those are taken along.
+        listeners = instrumentor_module.EngineTracer._remove_event_listener_params
+        _ENGINES.update(filter(None, [target() for target, *_ in listeners]))
         instrumentor.uninstrument()
+    _ENGINES.add(engine)
     instrumentor.instrument(
         engines=list(_ENGINES),
         enable_commenter=enable_commenter,

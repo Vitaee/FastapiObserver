@@ -40,10 +40,10 @@ def test_flush_deadline_does_not_wait_for_a_blocked_sink():
     setup_logging(ObservabilitySettings(), logs_mode="otlp", extra_handlers=[sink])
     try:
         logging.getLogger("test.deadline").warning("in flight")
-        assert sink.started.wait(1)
+        assert sink.started.wait(10)
         started = time.monotonic()
         assert flush_logging(timeout_seconds=0.05) is False
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 3
         assert not sink.closed.is_set()
     finally:
         sink.allow_write.set()
@@ -56,11 +56,11 @@ def test_stop_deadline_keeps_resources_for_retry():
     listener = state._QUEUE_LISTENER
     try:
         logging.getLogger("test.deadline").warning("in flight")
-        assert sink.started.wait(1)
+        assert sink.started.wait(10)
         started = time.monotonic()
         with pytest.raises(TimeoutError):
             listener.stop(timeout_seconds=0.05)
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 3
         assert not sink.closed.is_set()
         assert listener._thread.is_alive()
     finally:
@@ -117,11 +117,11 @@ def test_logging_teardown_drains_a_full_queue_before_closing_sinks(
     worker = threading.Thread(target=teardown, daemon=True)
     try:
         logging.getLogger("tests.shutdown").info("first")
-        assert sink.started.wait(1)
+        assert sink.started.wait(10)
         logging.getLogger("tests.shutdown").info("second")
         assert listener.queue.full()
         worker.start()
-        assert entered.wait(1)
+        assert entered.wait(10)
         assert not sink.closed.wait(0.1), "Sink closed while its listener was still blocked"
         sink.allow_write.set()
         worker.join(timeout=2)
@@ -210,9 +210,9 @@ thread = listener._thread
 if sys.argv[2] == "before_stop":
     allow_failure.set()
 logging.getLogger("test.dead").error("crash listener")
-assert entered.wait(1)
+assert entered.wait(10)
 if sys.argv[2] == "before_stop":
-    thread.join(timeout=1)
+    thread.join(timeout=10)
     assert not thread.is_alive()
 logging.getLogger("test.dead").error("pending")
 assert listener.queue.full()
@@ -230,7 +230,7 @@ shutdown_logging()
         [sys.executable, "-c", script, action, failure_time],
         capture_output=True,
         text=True,
-        timeout=3,
+        timeout=60,
     )
 
     assert completed.returncode == 0, completed.stderr

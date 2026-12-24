@@ -124,18 +124,18 @@ The library's own switches:
 | Variable | Default | Description |
 |---|---|---|
 | `OBS_OTEL_ENABLED` | `false` | Enable tracing |
-| `OBS_OTEL_EXCLUDED_URLS` | auto-derived | Comma-separated regular expressions, in OpenTelemetry's format, for requests not to trace. Unset, the metrics path, `OBS_METRICS_EXCLUDE_PATHS`, the control endpoint, FastAPI's docs routes and routes with `include_in_schema=False` are excluded, each matched as a whole path. A hidden route that also matches a visible one's path, as `/{path:path}` does, is traced. An `exclude` function in `FastAPI(telemetry=...)` applies as well. Setting this, or OpenTelemetry's `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`, replaces that list; entries are searched anywhere in the URL, so anchor them (`^/health$`). Empty traces everything |
+| `OBS_OTEL_EXCLUDED_URLS` | auto-derived | Comma-separated regular expressions, in OpenTelemetry's format, for requests not to trace. Unset, the metrics path, `OBS_METRICS_EXCLUDE_PATHS`, the control endpoint, FastAPI's docs routes and routes with `include_in_schema=False` are excluded, each matched as a whole path. A hidden route that also matches a visible one's path, as `/{path:path}` does, is traced. An `exclude` function in `FastAPI(telemetry=...)` applies as well. Setting this, or OpenTelemetry's `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS` or `OTEL_PYTHON_EXCLUDED_URLS`, replaces that list; entries are searched anywhere in the URL, so anchor them (`^/health$`). Empty traces everything |
 | `OBS_OTEL_LOGS_ENABLED` | `false` | Enable OTLP log export |
 | `OBS_OTEL_LOGS_MODE` | `local_json` | Where logs go with `OBS_OTEL_LOGS_ENABLED=true`: `both`, only `otlp`, or `local_json`, which exports nothing |
 | `OBS_OTEL_METRICS_ENABLED` | `false` | Enable OTLP metrics export |
 
-The specification's variables it reads:
+The specification's variables it reads. They also apply to what `OTelSettings`, `OTelLogsSettings` and `OTelMetricsSettings` in code leave open:
 
 | Variable | Default | Description |
 |---|---|---|
-| `OTEL_SDK_DISABLED` | `false` | `true` turns tracing and OTLP export off, whatever the switches above say |
+| `OTEL_SDK_DISABLED` | `false` | `true` turns tracing and OTLP export off, whatever the switches above or `enabled=True` in code say. `otlp` logs then go to stdout |
 | `OTEL_SERVICE_NAME` | - | Service name, used when `OBS_SERVICE_NAME` isn't set |
-| `OTEL_RESOURCE_ATTRIBUTES` | - | `key=value` pairs added to the resource, such as `deployment.environment.name=prod`. They override the service name, version and environment. A malformed pair is skipped |
+| `OTEL_RESOURCE_ATTRIBUTES` | - | `key=value` pairs added to the resource, such as `deployment.environment.name=prod`. They override the service name, version and environment, unless you pass `OTelSettings` in code: then those three come from the settings. A malformed pair is skipped |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Share of traces sampled. Sampling is always parent-based by trace ID, so `OTEL_TRACES_SAMPLER` isn't read |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | `grpc` or `http/protobuf`, for every signal. `http/json` is sent as `http/protobuf`, which a Collector accepts on the same port |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `OTEL_EXPORTER_OTLP_PROTOCOL` | The protocol for one signal |

@@ -13,15 +13,15 @@ The library also handles route-template metric labels (`/users/{user_id}` instea
 
 ## CPU per request, in process
 
-[`examples/benchmarks/request_cpu.py`](https://github.com/Vitaee/FastapiObserver/blob/main/examples/benchmarks/request_cpu.py) calls the ASGI app in-process without network I/O and measures process CPU per request, including background JSON formatting and redaction. Measured for 2.4.0 on an Apple ARM64 Mac with Python 3.14; 2.3.0 measures the same in `default` mode on that machine.
+[`examples/benchmarks/request_cpu.py`](https://github.com/Vitaee/FastapiObserver/blob/main/examples/benchmarks/request_cpu.py) calls the ASGI app in-process without network I/O and measures process CPU per request, including background JSON formatting and redaction. Measured for 2.6.2 on an Apple M1 with Python 3.14, as the median of five runs. On the same machine, `default` mode takes 81 µs with 2.6.1 and 63 µs with 2.4.0.
 
 | Mode | Added process CPU per request |
 |---|---:|
-| `default` (library-owned JSON queue + redaction) | ~42 µs |
-| `application` (`configure_logging=False`) | ~26 µs |
-| `sampled` (`OBS_LOG_SAMPLE_RATE=0.1`) | ~25 µs |
-| Each outbound call through `instrument_httpx_client` | +16 µs |
-| ...plus OpenTelemetry's HTTPX instrumentation, when `[otel-httpx]` is installed, even with tracing off | +37 µs |
+| `default` (library-owned JSON queue + redaction) | ~88 µs |
+| `application` (`configure_logging=False`) | ~55 µs |
+| `sampled` (`OBS_LOG_SAMPLE_RATE=0.1`) | ~46 µs |
+| Each outbound call through `instrument_httpx_client` | +27 µs |
+| ...plus OpenTelemetry's HTTPX instrumentation, when `[otel-httpx]` is installed, even with tracing off | +52 µs |
 
 In `sampled` mode, a fast successful request whose line is dropped skips building and redacting it. Metrics, warnings and errors are still recorded for every request.
 

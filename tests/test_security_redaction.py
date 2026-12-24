@@ -2,25 +2,36 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import io
 import json
 import logging
-from collections import deque, namedtuple
+import weakref
+from collections import UserList, deque, namedtuple
+from collections.abc import Iterator, Mapping
+from datetime import datetime, timezone
+from threading import get_ident
 from typing import Any
 from urllib.parse import parse_qsl
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, PrivateAttr, SecretStr
 
 from fastapiobserver import (
     ObservabilitySettings,
     StructuredJsonFormatter,
     install_observability,
 )
-from fastapiobserver.logging import shutdown_logging
+from fastapiobserver.logging import flush_logging, shutdown_logging
+from fastapiobserver.logging.snapshot import snapshot
 from fastapiobserver.middleware.events import _RequestEventBuilder, _sanitize_exception_message
-from fastapiobserver.security import SecurityPolicy, sanitize_event, strip_url_credentials
+from fastapiobserver.security import (
+    SecurityPolicy,
+    sanitize_event,
+    sanitize_record,
+    strip_url_credentials,
+)
 from fastapiobserver.security.redaction import (
     MAX_SANITIZE_DEPTH,
     redact_body,
@@ -89,10 +100,472 @@ class FieldName(str, enum.Enum):
 )
 def test_fields_inside_objects_are_redacted_by_name(value: Any) -> None:
     masked = {"user": "ada", "password": "***"}
-    for container in (list, tuple, deque, lambda items: dict(enumerate(items)).values()):
+    for container in (list, tuple, deque, UserList, lambda items: dict(enumerate(items)).values()):
         sanitized = sanitize_event({"one": value, "many": container([value])}, SecurityPolicy())
         assert sanitized["one"] == masked
         assert list(sanitized["many"]) == [masked]
+
+
+class OwnRepr:
+    def __repr__(self) -> str:
+        return "<Login ada>"
+
+
+@dataclasses.dataclass
+class ReprDataclass(OwnRepr):
+    note: str = "S3CRET"
+    __repr__ = OwnRepr.__repr__
+
+
+class ReprModel(BaseModel):
+    note: str = "S3CRET"
+    __repr__ = OwnRepr.__repr__
+
+
+class StrModel(BaseModel):
+    note: str = "S3CRET"
+    __str__ = OwnRepr.__repr__
+
+
+class ReprTuple(namedtuple("ReprTuple", "note")):
+    __repr__ = OwnRepr.__repr__
+
+
+@dataclasses.dataclass(repr=False)
+class HiddenFields(OwnRepr):
+    note: str = "S3CRET"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [ReprDataclass(), ReprModel(), StrModel(), ReprTuple("S3CRET"), HiddenFields()],
+    ids=lambda value: type(value).__name__,
+)
+def test_what_a_class_leaves_out_of_its_own_text_is_not_logged(value: Any) -> None:
+    logged = sanitize_event({"login": value}, SecurityPolicy())
+    assert logged == {"login": {}}
+
+
+class ShownModel(BaseModel):
+    user: str = "ada"
+    password: str = "S3CRET"
+    note: str = "left out"
+
+    def __str__(self) -> str:
+        return f"Login(user={self.user!r}, password={self.password!r})"
+
+
+class ShownInRepr(ShownModel):
+    password: str = Field("S3CRET", repr=False)
+    __str__ = BaseModel.__str__
+    __repr__ = ShownModel.__str__
+
+
+@dataclasses.dataclass(repr=False)
+class ShownDataclass:
+    user: str = "ada"
+    password: str = "S3CRET"
+    note: str = "left out"
+    not_set: str = dataclasses.field(init=False)
+    __repr__ = ShownModel.__str__
+
+
+class ShownTuple(namedtuple("ShownTuple", "user password note")):
+    __str__ = ShownModel.__str__
+
+
+@pytest.mark.parametrize(
+    "value",
+    [ShownModel(), ShownInRepr(), ShownDataclass(), ShownTuple("ada", "S3CRET", "left out")],
+    ids=lambda value: type(value).__name__,
+)
+def test_what_a_class_shows_in_its_own_text_is_redacted_by_name(value: Any) -> None:
+    shown = {"user": "ada", "password": "***"}
+    if isinstance(value, ShownInRepr):
+        del shown["password"]  # the field has repr=False
+    assert sanitize_event({"login": value}, SecurityPolicy()) == {"login": shown}
+
+
+class Credentials(BaseModel):
+    username: str = "bob"
+    password: str = 'S3"CRET'
+
+
+class JsonModel(BaseModel):
+    creds: Credentials = Credentials()
+    note: str = "left"  # is in "leftover", but not as a word
+
+    def __str__(self) -> str:
+        return self.creds.model_dump_json() + " leftover"
+
+
+@dataclasses.dataclass(repr=False)
+class JsonDataclass:
+    creds: list[Credentials] = dataclasses.field(default_factory=lambda: [Credentials()])
+
+    def __str__(self) -> str:
+        return json.dumps([login.model_dump() for login in self.creds])
+
+
+class JsonTuple(namedtuple("JsonTuple", "creds")):
+    def __str__(self) -> str:
+        return json.dumps(self.creds)
+
+
+class PrivateModel(BaseModel):
+    username: str = "bob"
+    _password: str = PrivateAttr("S3CRET")
+
+    def __str__(self) -> str:
+        return f"{self.username}:{self._password}"
+
+
+@dataclasses.dataclass
+class AttributeDataclass:
+    username: str = "bob"
+
+    def __post_init__(self) -> None:
+        self.password = "S3CRET"
+
+    def __repr__(self) -> str:
+        return f"{self.username}:{self.password}"
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["direct", "as logged"])
+@pytest.mark.parametrize("mode", ["mask", "hash", "drop"])
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        (JsonModel(), {"creds": {"username": "bob", "password": "***"}}),
+        (JsonDataclass(), {"creds": [{"username": "bob", "password": "***"}]}),
+        (JsonTuple({"password": 'S3"CRET'}), {"creds": {"password": "***"}}),
+        (PrivateModel(), {"username": "bob"}),
+        (AttributeDataclass(), {"username": "bob"}),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_a_secret_inside_an_object_with_its_own_text_is_not_logged(
+    value: Any, shown: object, mode: str, copied: bool
+) -> None:
+    policy = SecurityPolicy(redaction_mode=mode)
+    sanitized = sanitize_event({"login": snapshot(value) if copied else value}, policy)
+    assert "CRET" not in json.dumps(sanitized)
+    if mode == "mask":
+        assert sanitized == {"login": shown}
+
+
+class _Unreadable(Mapping[str, Any]):
+    def __getitem__(self, key: str) -> Any:
+        raise RuntimeError
+
+    def __iter__(self) -> Iterator[str]:
+        raise RuntimeError
+
+    def __len__(self) -> int:
+        return 1
+
+
+@dataclasses.dataclass(repr=False)
+class _Login:
+    held: Any
+
+    def __str__(self) -> str:
+        return "password: S3CRET"
+
+
+@dataclasses.dataclass(repr=False)
+class _NoText:
+    password: str = "S3CRET"
+
+    def __str__(self) -> str:
+        raise RuntimeError
+
+
+def _nested(depth: int) -> Any:
+    return [_nested(depth - 1)] if depth else {"password": "S3CRET"}
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["direct", "as logged"])
+@pytest.mark.parametrize(
+    "held", [_nested(MAX_SANITIZE_DEPTH + 1), _nested(5), _NoText()], ids=["deep", "cut", "no text"]
+)
+def test_the_text_of_an_object_that_was_not_checked_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, held: Any, copied: bool
+) -> None:
+    monkeypatch.setattr("fastapiobserver.logging.snapshot.MAX_SANITIZE_DEPTH", 3)
+    value = snapshot(_Login(held)) if copied else _Login(held)
+    assert "S3CRET" not in json.dumps(sanitize_event({"login": value}, SecurityPolicy()))
+
+
+def test_the_text_of_an_object_that_holds_what_it_is_in_is_not_logged() -> None:
+    session: dict[str, Any] = {"password": "S3CRET"}
+    session["login"] = _Login(session)
+    for value in (session, snapshot(session), snapshot({"unreadable": _Login(_Unreadable())})):
+        assert "S3CRET" not in json.dumps(sanitize_event({"session": value}, SecurityPolicy()))
+
+
+def test_a_header_that_is_not_allowed_is_not_in_an_objects_text() -> None:
+    @dataclasses.dataclass(repr=False)
+    class Call:
+        headers: dict[str, str]
+
+        def __str__(self) -> str:
+            return str(self.headers)
+
+    call = Call({"accept": "text/html", "x-internal": "S3CRET"})
+    policy = SecurityPolicy(header_allowlist=("accept",))
+    assert sanitize_event({"call": call}, policy) == {"call": {"headers": {"accept": "text/html"}}}
+
+
+def test_what_an_object_held_when_it_was_logged_decides_about_its_text() -> None:
+    held = {"password": "S3CRET"}
+    logged = snapshot(_Login(held))
+    held.clear()
+    assert sanitize_event({"login": logged}, SecurityPolicy()) == {
+        "login": {"held": {"password": "***"}}
+    }
+
+
+def test_a_field_hidden_on_purpose_is_not_logged_because_its_value_is_in_the_text() -> None:
+    class Patient(BaseModel):
+        id: int = 71234
+        name: str = "Fiona"
+        sex: str = Field("F", repr=False)
+        floor: int = Field(2, repr=False)
+        password: str = "S3CRET"
+
+        def __str__(self) -> str:
+            return f"{self.name}s bed: patient {self.id} {self.name} in 2 F"
+
+    shown = {"id": 71234, "name": "Fiona"}
+    assert sanitize_event({"patient": Patient()}, SecurityPolicy()) == {"patient": shown}
+
+
+class _Hidden(BaseModel):
+    username: str = "bob"
+    password: str = Field("S3CRET", repr=False)
+
+
+@dataclasses.dataclass(repr=False)
+class _Printed:
+    """Prints all it holds, as JSON where that is possible."""
+
+    held: Any
+
+    def __str__(self) -> str:
+        held = self.held.model_dump() if isinstance(self.held, BaseModel) else self.held
+        return json.dumps(held, default=str)
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["direct", "as logged"])
+@pytest.mark.parametrize(
+    ("held", "logged"),
+    [
+        (_Hidden(), {"username": "bob"}),
+        ([ValueError("no route to postgresql://u:S3CRET@db/app")],
+         ["no route to postgresql://***:***@db/app"]),
+        ({"on": True, "off": None, "at": "Zürich"}, None),  # JSON has "Z\u00fcrich"
+        ({"on": True, "off": None, "at": "Bern\nEast"},
+         {"on": True, "off": None, "at": "Bern\nEast"}),
+        ("***", "***"),
+        ([], None),
+        ("", None),
+    ],
+    ids=["hidden field", "error", "written differently", "JSON", "no words", "empty", "blank"],
+)
+def test_an_object_that_prints_itself_is_logged_by_the_fields_it_shows(
+    held: Any, logged: Any, copied: bool
+) -> None:
+    value = snapshot(_Printed(held)) if copied else _Printed(held)
+    assert sanitize_event({"printed": value}, SecurityPolicy()) == {
+        "printed": {} if logged is None else {"held": logged}
+    }
+
+
+def test_only_fields_that_the_text_shows_completely_are_logged() -> None:
+    class Author(BaseModel):
+        name: str = "ada"
+        age: int = 36
+
+        def __str__(self) -> str:
+            return f"Author {self.name}"
+
+    class City(BaseModel):
+        named: str = "Bern"
+
+    @dataclasses.dataclass(repr=False)
+    class Book:
+        by: Author = dataclasses.field(default_factory=Author)
+        printed_in: City = dataclasses.field(default_factory=City)
+        pages: int = dataclasses.field(default=300, repr=False)
+        mood: str = "🙂"
+        parts: Any = None
+
+        def __str__(self) -> str:
+            return f"Book by {self.by} from Bern with 300 pages"
+
+    loop: list[Any] = ["book", "by"]
+    loop.append(loop)
+    shown = {"by": {"name": "ada"}, "printed_in": {"named": "Bern"}}
+    for parts, logged in (
+        (None, {}),
+        (_Unreadable(), {}),
+        (_NoText(), {}),
+        ({"ada@x.org": 300}, {}),
+        (loop, {"parts": ["book", "by", "<circular reference>"]}),
+    ):
+        assert sanitize_event({"book": Book(parts=parts)}, SecurityPolicy()) == {
+            "book": {**shown, **logged}
+        }
+
+
+def test_a_model_that_prints_itself_as_json_keeps_its_dates() -> None:
+    class Blood(enum.Enum):
+        A_NEGATIVE = 7
+
+    class Visit(BaseModel):
+        number: int = 7
+        at: datetime = datetime(2026, 12, 24, 10, 0, 37, tzinfo=timezone.utc)
+        blood: Blood = Field(Blood.A_NEGATIVE, exclude=True)
+
+        def __str__(self) -> str:
+            return self.model_dump_json()
+
+    assert snapshot(Visit()) == {"number": 7, "at": "2026-12-24 10:00:37+00:00"}
+
+
+def test_logging_an_object_does_not_read_what_the_app_still_needs() -> None:
+    rows, file = (row for row in "ab"), io.StringIO("ab")
+    for source in (rows, file, map(str, "ab")):
+        assert sanitize_event({"login": _Login(source)}, SecurityPolicy()) == {"login": {}}
+        assert snapshot(_Login(source)) == {}
+        assert "".join(source) == "ab"
+
+
+def test_an_object_that_never_ends_is_not_searched_forever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Endless(Mapping[str, Any]):
+        def __getitem__(self, key: str) -> Any:
+            return Endless()
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(["s3cret"])
+
+        def __len__(self) -> int:
+            return 1
+
+    monkeypatch.setattr("fastapiobserver.security.redaction.MAX_SANITIZE_CONTAINERS", 100)
+    assert sanitize_event({"login": _Login(Endless())}, SecurityPolicy()) == {"login": {}}
+
+
+def test_two_objects_in_a_pair_are_not_taken_for_a_name_and_a_value() -> None:
+    pairs = [(ShownModel(), {"id": 1})]
+    for value in (pairs, snapshot(pairs)):
+        [[login, order]] = sanitize_event({"pairs": value}, SecurityPolicy())["pairs"]
+        assert (login, order) == ({"user": "ada", "password": "***"}, {"id": 1})
+
+
+def test_what_an_object_is_linked_to_does_not_use_up_what_a_line_can_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @dataclasses.dataclass(eq=False)
+    class Post:
+        id: int
+        links: list["Post"] = dataclasses.field(default_factory=list)
+        by_user: dict[str, int] = dataclasses.field(default_factory=lambda: {"ada@x.org": 1})
+
+        def __repr__(self) -> str:
+            return f"Post {self.id} by 1 user"
+
+    monkeypatch.setattr("fastapiobserver.logging.snapshot.MAX_SANITIZE_CONTAINERS", 100)
+    posts = [Post(number) for number in range(1, 30)]
+    for post in posts:
+        post.links = [other for other in posts if other is not post]
+
+    logged = sanitize_event(snapshot({"post": posts[0], "cart": {"total": 1}}), SecurityPolicy())
+
+    assert logged == {"post": {"id": 1}, "cart": {"total": 1}}
+
+
+def test_an_object_that_cannot_be_looked_at_does_not_lose_the_line_or_the_response() -> None:
+    class Service:
+        pass
+
+    gone = weakref.proxy(Service())  # as a lazy object that isn't set up yet, any use of it fails
+    app = FastAPI()
+
+    @app.get("/")
+    def index() -> None:
+        logging.getLogger("tests").debug("held", extra={"event": {"id": 1, "service": gone}})
+        logging.getLogger("tests").info("written", extra={"event": {"id": 1, "service": gone}})
+
+    settings = ObservabilitySettings(log_level_on_error="DEBUG")
+    install_observability(app, settings, metrics_enabled=False)
+    collector = capture_logs(settings)
+
+    assert TestClient(app).get("/").status_code == 200
+    assert flush_logging()
+    direct = sanitize_event({"service": gone}, SecurityPolicy())
+    assert direct["service"].startswith("<unprintable ")
+    [line] = [line for line in collector.payloads if line["logger"] == "tests"]
+    assert (line["message"], line["event"]["id"]) == ("written", 1)
+    assert line["event"]["service"].startswith("<unprintable ")
+
+
+def test_fields_that_a_dataclass_adds_without_a_repr_are_left_out() -> None:
+    @dataclasses.dataclass(repr=False)
+    class Admin(LoginDataclass):
+        recovery_code: str = "S3CRET"
+
+    @dataclasses.dataclass(repr=False)
+    class Guest(LoginDataclass):
+        user: str = dataclasses.field(default="S3CRET", repr=False)
+
+    assert sanitize_event({"login": Guest()}, SecurityPolicy()) == {"login": {"password": "***"}}
+    assert "recovery_code" not in repr(Admin())
+    assert sanitize_event({"login": Admin()}, SecurityPolicy()) == {
+        "login": {"user": "ada", "password": "***"}
+    }
+
+
+@pytest.mark.parametrize("name", ["headers", "Headers"])
+def test_headers_logged_as_pairs_are_redacted_by_name(name: str) -> None:
+    pairs = [("Authorization", "Bearer S3CRET"), ("x-internal-key", "S3CRET"), ("accept", "*/*")]
+    raw = [(key.encode(), value.encode()) for key, value in pairs]
+    policy = SecurityPolicy(redacted_headers=("x-internal-key",))
+
+    sanitized = sanitize_event({name: pairs, "scope": {"headers": raw}, "form": pairs}, policy)
+
+    assert sanitized[name] == [
+        ("Authorization", "***"), ("x-internal-key", "***"), ("accept", "*/*"),
+    ]
+    assert sanitized["scope"]["headers"] == [
+        (b"Authorization", "***"), (b"x-internal-key", "***"), (b"accept", b"*/*"),
+    ]
+    assert sanitized["form"][0] == ("Authorization", "***")
+    policy = SecurityPolicy(header_allowlist=("accept",))
+    assert sanitize_event({name: pairs}, policy) == {name: [("accept", "*/*")]}
+    assert sanitize_event({name: raw}, policy) == {name: [(b"accept", b"*/*")]}
+
+
+def test_names_in_a_list_are_not_taken_for_a_name_and_a_value() -> None:
+    event = {"missing": ["password", "email"], "loc": [["body", "password"]]}
+    assert sanitize_event(event, SecurityPolicy()) == event
+
+
+def test_objects_that_all_refer_to_each_other_do_not_fill_the_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fastapiobserver.security.redaction.MAX_SANITIZE_CONTAINERS", 100)
+    nodes: list[dict[str, Any]] = [{"id": number} for number in range(8)]
+    for node in nodes:
+        node["links"] = [other for other in nodes if other is not node]
+
+    line = json.dumps(sanitize_event({"node": nodes[0], "last": 1}, SecurityPolicy()))
+
+    assert line.count('"links"') <= 100
+    assert json.loads(line)["last"] == 1
 
 
 def test_an_object_that_fails_to_list_its_fields_is_not_written_as_text() -> None:
@@ -158,6 +631,56 @@ def test_logging_a_database_model_never_queries_the_database() -> None:
             "user": {"id": 1, "password": "***"},
             "row": {"id": 1, "password": "***"},
         }
+
+
+def test_a_database_model_is_read_only_by_the_thread_that_logs_it() -> None:
+    sa = pytest.importorskip("sqlalchemy")
+    orm = pytest.importorskip("sqlalchemy.orm")
+    threads: list[int] = []
+
+    class NotACustomer(Exception):
+        def __str__(self) -> str:
+            threads.append(get_ident())
+            return f"{self.args[0]} is not a customer"
+
+    class User:
+        def __repr__(self) -> str:
+            return f"User({self.id})"  # type: ignore[attr-defined]
+
+    registry = orm.registry()
+    registry.map_imperatively(
+        User, sa.Table("users", registry.metadata, sa.Column("id", sa.Integer, primary_key=True))
+    )
+    engine = sa.create_engine(
+        "sqlite://", poolclass=sa.pool.StaticPool, connect_args={"check_same_thread": False}
+    )
+    registry.metadata.create_all(engine)
+    collector = capture_logs()
+    sa.event.listen(engine, "before_cursor_execute", lambda *_: threads.append(get_ident()))
+    log = logging.getLogger("tests.orm")
+    with orm.Session(engine) as session:
+        for _ in range(3):
+            user = User()
+            session.add(user)
+            session.commit()  # expires the user, so its repr() has to load it again
+            context = {"users": {user}}
+            log.info("created", extra={"event": {"user": user}, "user_context": context})
+            assert flush_logging()
+        try:
+            raise NotACustomer(user)
+        except NotACustomer:
+            log.exception("failed")
+            assert flush_logging()
+
+    *created, failed = collector.payloads
+    error = failed["error"]
+    assert error["message"] == "User(3) is not a customer"
+    assert error["message"] in error["stacktrace"]
+    assert set(threads) == {get_ident()}
+    assert [line["event"] for line in created] == [
+        {"user": f"User({number})"} for number in (1, 2, 3)
+    ]
+    assert created[0]["user_context"] == {"users": ["User(1)"]}
 
 
 @pytest.mark.parametrize(
@@ -393,6 +916,46 @@ def test_request_lines_keep_their_fields_with_an_event_key_allowlist(
     [completed] = [line for line in lines if line.get("message") == "request.completed"]
     assert completed["request_id"]
     assert completed["event"] == {"method": "GET", "status_code": 200}
+
+
+def test_a_database_model_that_prints_itself_is_logged_as_it_is_after_a_commit() -> None:
+    sa = pytest.importorskip("sqlalchemy")
+    orm = pytest.importorskip("sqlalchemy.orm")
+
+    class Base(orm.MappedAsDataclass, orm.DeclarativeBase):
+        pass
+
+    class Item(Base):
+        __tablename__ = "items"
+        id = orm.mapped_column(sa.Integer, primary_key=True, init=False)
+        title = orm.mapped_column(sa.String)
+        __annotations__ = {"id": orm.Mapped[int], "title": orm.Mapped[str]}
+
+        def __repr__(self) -> str:
+            return f"Item {self.id}: {self.title}"
+
+    engine = sa.create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with orm.Session(engine) as session:
+        session.add(item := Item(title="tea"))
+        session.commit()  # the repr() has to load the fields again
+        assert snapshot(item) == {"id": 1, "title": "tea"}
+
+
+def test_a_field_name_does_not_mask_the_librarys_own_fields() -> None:
+    record = {"app_name": "shop", "request_id": "r-1", "event": {"name": "Ada", "id": 1}}
+    policy = SecurityPolicy(redacted_fields=("name", "id"))
+    assert sanitize_record(record, policy) == {**record, "event": {"name": "***", "id": "***"}}
+    policy = SecurityPolicy(redacted_fields=("request_id",))
+    assert sanitize_record(record, policy) == {**record, "request_id": "***"}
+    enriched = {"service": {"password": "hunter2"}}
+    assert sanitize_record(enriched, SecurityPolicy()) == {"service": {"password": "***"}}
+
+
+def test_an_event_key_allowlist_also_covers_an_event_without_keys() -> None:
+    assert sanitize_record({"event": "S3CRET", "level": "INFO"}, _ALLOWLIST) == {
+        "event": {}, "level": "INFO",
+    }
 
 
 def test_otlp_attributes_keep_the_records_fields_with_an_event_key_allowlist() -> None:

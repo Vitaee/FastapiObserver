@@ -109,9 +109,13 @@ def install_observability(
         settings = settings or ObservabilitySettings.from_env()
         security_policy = security_policy or SecurityPolicy.from_env()
         trusted_proxy_policy = trusted_proxy_policy or TrustedProxyPolicy.from_env()
-        otel_settings = otel_settings or OTelSettings.from_env()
-        otel_logs_settings = otel_logs_settings or OTelLogsSettings.from_env()
-        otel_metrics_settings = otel_metrics_settings or OTelMetricsSettings.from_env()
+        otel_settings = (otel_settings or OTelSettings.from_env()).with_standard_env()
+        otel_logs_settings = (
+            otel_logs_settings or OTelLogsSettings.from_env()
+        ).with_standard_env()
+        otel_metrics_settings = (
+            otel_metrics_settings or OTelMetricsSettings.from_env()
+        ).with_standard_env()
         runtime_control_settings = runtime_control_settings or RuntimeControlSettings.from_env()
 
     # Settings for the lifespan to read.

@@ -9,7 +9,7 @@ import threading
 from hashlib import sha256
 from types import FrameType
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -45,6 +45,12 @@ _user_context_var: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 _request_state_var: ContextVar[RequestState | None] = ContextVar(
     "request_state", default=None
+)
+# The instrumented HTTP client whose call is under way, for calls that it makes by itself.
+_http_client_var: ContextVar[object | None] = ContextVar("observed_http_client", default=None)
+_REQUEST_VARS: tuple[ContextVar[Any], ...] = (
+    _request_id_var, _trace_id_var, _span_id_var, _user_context_var, _request_state_var,
+    _http_client_var,
 )
 # Reentrant, because garbage collection can start while a thread holds it, and returning
 # the connection of a database session that was never closed ends in on_db_checkin().
@@ -478,6 +484,9 @@ class RequestState:
     def _release(self) -> None:
         # Caller holds _CALLS_LOCK, shared with admission and snapshots.
         self.closed = True
+        # A context that outlives the request, such as a timer's, still holds this state,
+        # and would keep everything on request.state in memory.
+        self.scope = {}
         self.calls, self.call_errors = {}, {}
         self.statements.clear()
         self.statement_origins.clear()
@@ -626,6 +635,41 @@ def get_user_context() -> dict[str, Any] | None:
 
 def clear_user_context() -> None:
     set_user_context(None)
+
+
+def enter_request_context() -> list[Any]:
+    """Leave the state of a request that calls this app in-process alone, and return what
+    was current, for ``restore_request_context()`` once this request is over."""
+    outer = [variable.get() for variable in _REQUEST_VARS]
+    _request_state_var.set(None)
+    _http_client_var.set(None)
+    return outer
+
+
+async def call_server(function: Callable[..., Awaitable[Any]], *args: Any) -> Any:
+    """Await a server's ``receive()`` or ``send()`` as if no request were current.
+
+    Uvicorn stops reading while a large body waits. It goes on from inside these calls, and
+    then starts the next requests of the connection in a copy of the context they were made
+    in. With this request's user in there, that would be the user of those requests too.
+    """
+    request = [variable.get() for variable in _REQUEST_VARS]
+    clear_request_context()
+    try:
+        return await function(*args)
+    finally:
+        for variable, value in zip(_REQUEST_VARS, request):
+            if variable.get() is None:  # else a wrapper around the app has set it in there
+                variable.set(value)
+
+
+def clear_request_context() -> None:
+    restore_request_context([None] * len(_REQUEST_VARS))
+
+
+def restore_request_context(saved: list[Any]) -> None:
+    for variable, value in zip(_REQUEST_VARS, saved):
+        variable.set(value)
 
 
 @contextmanager

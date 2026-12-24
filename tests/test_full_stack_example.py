@@ -149,23 +149,26 @@ def test_background_work_keeps_response_timing_and_later_failure(demo_server, fa
 
 
 @pytest.mark.parametrize(
-    "failure, timeout, expected_status, errors",
+    "failure, seconds, timeout, expected_status, errors",
     [
-        (False, 1.0, 200, {}),
-        (True, 1.0, 502, {"http_5xx": 1}),
-        (False, 0.02, 504, {"read_timeout": 1}),
+        (False, 0.1, 5, 200, {}),
+        (True, 0.1, 5, 502, {"http_5xx": 1}),
+        # Long enough to connect on a busy machine, which would be a connect_timeout.
+        (False, 3, 0.5, 504, {"read_timeout": 1}),
     ],
 )
-def test_downstream_calls_without_tracing(demo_server, failure, timeout, expected_status, errors):
+def test_downstream_calls_without_tracing(
+    demo_server, failure, seconds, timeout, expected_status, errors
+):
     base_url, log_path = demo_server
     response = httpx2.get(
         f"{base_url}/lab/downstream",
-        params={"seconds": 0.1, "timeout": timeout, "failure": failure},
+        params={"seconds": seconds, "timeout": timeout, "failure": failure},
     )
     assert response.status_code == expected_status
     record = wait_record(log_path, response.headers["x-request-id"])
     assert record["event"]["http"]["count"] == 1
-    assert record["event"]["http"]["ms"] >= (10 if timeout < 0.1 else 80)
+    assert record["event"]["http"]["ms"] >= 80
     assert record["event"]["http"].get("errors", {}) == errors
 
 
@@ -188,15 +191,15 @@ def test_concurrent_requests_keep_their_own_call_totals(demo_server):
         assert event["http"]["ms"] >= 40 * count
 
 
-@pytest.mark.parametrize("timeout", [1.0, 0.02])
-def test_streamed_downstream_completion_and_failure(demo_server, timeout):
+@pytest.mark.parametrize("seconds, timeout", [(0.1, 5), (3, 0.5)])
+def test_streamed_downstream_completion_and_failure(demo_server, seconds, timeout):
     base_url, log_path = demo_server
     with httpx2.stream(
-        "GET", f"{base_url}/lab/downstream-stream", params={"seconds": 0.1, "timeout": timeout}
+        "GET", f"{base_url}/lab/downstream-stream", params={"seconds": seconds, "timeout": timeout}
     ) as response:
         assert response.status_code == 200
         request_id = response.headers["x-request-id"]
-        if timeout < 0.1:
+        if timeout < seconds:
             with pytest.raises(httpx2.HTTPError):
                 b"".join(response.iter_bytes())
         else:
@@ -204,7 +207,7 @@ def test_streamed_downstream_completion_and_failure(demo_server, timeout):
     record = wait_record(log_path, request_id)
     assert record["event"]["status_code"] == 200
     assert record["event"]["http"]["count"] == 1
-    if timeout < 0.1:
+    if timeout < seconds:
         assert record["message"] == "request.failed"
         assert record["event"]["response_completed"] is False
         assert record["event"]["http"]["errors"] == {"read_timeout": 1}
@@ -221,7 +224,7 @@ def test_failure_lab_produces_the_named_warnings(demo_server) -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
     )
 
     assert completed.returncode == 0, completed.stderr
@@ -250,7 +253,7 @@ def test_failure_lab_local_mode_runs_standalone() -> None:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
     )
 
     assert completed.returncode == 0, completed.stderr
@@ -301,6 +304,10 @@ def test_alerts_and_grafana_dashboard_cover_all_diagnostic_metrics() -> None:
         assert referenced <= known_metrics
 
     assert diagnostic_counters <= set(re.findall(r"fastapiobserver_[a-z0-9_]+", alerts_text))
+    # A new series counts whole, but not an old one that comes back after failed scrapes.
+    new_series = re.findall(r"unless \w+ offset 5m", alerts_text)
+    after_gap = "unless on (job, instance) up offset 5m == 0"
+    assert len(new_series) == alerts_text.count(after_gap) == alerts_text.count("or increase(")
     assert diagnostic_counters <= set(re.findall(r"fastapiobserver_[a-z0-9_]+", dashboard_text))
 
 

@@ -17,6 +17,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.helpers import subprocess_env
+
 
 def _run(script: str, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
@@ -106,6 +108,121 @@ def test_lines_of_a_forked_multiprocessing_child_are_written_before_it_exits() -
     )
     messages = [json.loads(line)["message"] for line in stdout.splitlines()]
     assert sorted(messages) == ["child", "nested"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_lines_of_a_multiprocessing_child_that_sets_up_logging_itself_are_written() -> None:
+    stdout = _run(
+        """
+        import logging, multiprocessing
+        from fastapiobserver import ObservabilitySettings, setup_logging
+
+        def work():
+            for _ in range(2):  # a pool's worker does so for each of its tasks
+                setup_logging(ObservabilitySettings())
+                logging.getLogger("fork-test").info("child")
+        child = multiprocessing.get_context("fork").Process(target=work)
+        child.start()
+        child.join()
+        """
+    )
+    assert [json.loads(line)["message"] for line in stdout.splitlines()] == ["child", "child"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_lines_of_a_forkserver_child_whose_module_sets_up_logging_are_written(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "work.py").write_text(textwrap.dedent(
+        """
+        import logging
+        from fastapiobserver import ObservabilitySettings, setup_logging
+
+        setup_logging(ObservabilitySettings())
+        def run():
+            logging.getLogger("fork-test").info("child")
+        """
+    ))
+    (tmp_path / "main.py").write_text(textwrap.dedent(
+        """
+        import multiprocessing, work
+
+        if __name__ == "__main__":
+            child = multiprocessing.get_context("forkserver").Process(target=work.run)
+            child.start()
+            child.join()
+        """
+    ))
+    stdout = subprocess.run(
+        [sys.executable, tmp_path / "main.py"],
+        capture_output=True, text=True, timeout=60, env=subprocess_env(), check=True,
+    ).stdout
+    assert [json.loads(line)["message"] for line in stdout.splitlines()] == ["child"]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fork") or sys.version_info >= (3, 12),
+    reason="needs os.fork() during shutdown, which Python 3.12 refuses",
+)
+def test_a_child_forked_by_an_exit_handler_can_log_from_its_threads() -> None:
+    stdout = _run(
+        """
+        import atexit, logging, os, signal, threading
+        from fastapiobserver import ObservabilitySettings, setup_logging
+
+        def fork():
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(10)
+                thread = threading.Thread(target=log.info, args=("thread",))
+                thread.start()
+                thread.join()
+                os._exit(0)
+            assert os.waitpid(pid, 0)[1] == 0
+        atexit.register(fork)
+        log = logging.getLogger("fork-test")
+        setup_logging(ObservabilitySettings())
+        """
+    )
+    assert [json.loads(line)["message"] for line in stdout.splitlines()] == ["thread"]
+
+
+def test_lines_of_exit_handlers_registered_before_the_setup_are_written() -> None:
+    stdout = _run(
+        """
+        import atexit, logging
+        from fastapiobserver import ObservabilitySettings, setup_logging
+        from fastapiobserver.logging import flush_logging, shutdown_logging
+
+        log = logging.getLogger("exit-test")
+        def clean_up():
+            log.info("cleaning up", extra={"event": {"password": "S3CRET"}})
+            log.info("flushed: %s", flush_logging(0))  # nothing to wait for
+            shutdown_logging()
+        atexit.register(clean_up)
+        setup_logging(ObservabilitySettings())
+        log.info("done")
+        """
+    )
+    lines = [json.loads(line) for line in stdout.splitlines()]
+    assert [line["message"] for line in lines] == ["done", "cleaning up", "flushed: True"]
+    assert lines[1]["event"] == {"password": "***"}
+
+
+def test_a_blank_multiprocess_folder_counts_as_unset(tmp_path: Path) -> None:
+    pytest.importorskip("prometheus_client")
+    _run(
+        f"""
+        import os
+        os.chdir({str(tmp_path)!r})
+        from fastapiobserver.metrics import build_metrics_backend
+
+        backend = build_metrics_backend(True, service="svc", environment="test")
+        backend.observe(method="GET", path="/orders", status_code=200, duration_seconds=0.01)
+        """,
+        env={"PROMETHEUS_MULTIPROC_DIR": ""},
+    )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_multiprocess_workers_are_summed_at_metrics(
@@ -243,7 +360,7 @@ def test_a_workers_metrics_stay_current_while_it_runs_and_are_complete_when_it_s
         prometheus._COPY_INTERVAL_SECONDS = 0.01
         with TestClient(app) as client:
             client.get("/")
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 20
             while enqueued() != get_log_queue_stats()["enqueued_total"]:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)

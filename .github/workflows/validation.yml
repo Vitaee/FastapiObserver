@@ -43,7 +43,7 @@ jobs:
         run: |
           python -m venv /tmp/operation-wheel
           /tmp/operation-wheel/bin/pip install --no-deps dist/packages/*.whl
-          /tmp/operation-wheel/bin/pip install 'pydantic-settings>=2.10.1'
+          /tmp/operation-wheel/bin/pip install 'pydantic-settings>=2.13.0'
           cd /tmp
           /tmp/operation-wheel/bin/python - <<'PY'
           import importlib.util, io, json, logging, threading

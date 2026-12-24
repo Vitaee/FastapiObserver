@@ -30,8 +30,21 @@ mask a harmless field such as `token_type` or `password_changed_at`.
 The fields of an object match too. In `event`, `user_context` and enriched fields, Pydantic
 models, dataclasses, named tuples and database rows are logged as objects with one value per
 field, and sets as lists. A field that the class leaves out of its `repr()`, as with
-`Field(repr=False)`, is left out of the log line. Any other object is logged as its `str()`,
-without looking inside. A container that holds itself is cut with `<circular reference>`.
+`Field(repr=False)`, is left out of the log line. If such a class has a
+`__repr__` or `__str__` of its own, the log has only the fields that this text shows completely,
+masked by name, or `{}` if there are none. The text itself is not logged, because it could hold
+a secret in any form. A value counts as shown if the text has it as `str()` or JSON writes it,
+so a number that the text rounds is left out. Any other object is logged as its `str()`, without
+looking inside: what your class prints is what the log shows. A container that holds itself is
+cut with `<circular reference>`, and what is nested deeper than 32 levels, or comes after
+50,000 objects in one line, is left out.
+
+Pairs match by their name too, so `request.headers.items()` and the raw headers in an ASGI
+scope are masked like `request.headers`.
+
+The library's own fields, such as `app_name` and `request_id`, are masked only if you list
+their exact name. `OBS_REDACTED_FIELDS=name` masks a customer's `name` and `first_name`, and
+leaves `app_name` readable.
 
 `OBS_REDACTED_FIELDS` and `OBS_REDACTED_HEADERS` add names to the built-in or preset
 list, and those match the same way. To set the exact list, pass

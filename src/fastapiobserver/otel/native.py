@@ -20,7 +20,7 @@ def native_telemetry_config(app: Any) -> MutableMapping[str, Any] | None:
 
 
 def trace_natively(
-    app: Any, excluded_urls_csv: str | None, trusted_proxy_policy: TrustedProxyPolicy
+    app: Any, excluded_urls_csv: str, trusted_proxy_policy: TrustedProxyPolicy
 ) -> bool:
     """Let FastAPI trace requests itself, skipping the excluded URLs.
 
@@ -35,7 +35,7 @@ def trace_natively(
 
 
 def exclude_natively(
-    app: Any, excluded_urls_csv: str | None, trusted_proxy_policy: TrustedProxyPolicy
+    app: Any, excluded_urls_csv: str, trusted_proxy_policy: TrustedProxyPolicy
 ) -> None:
     """Skip the excluded URLs, and what the app excludes itself, in FastAPI's own traces
     and metrics."""

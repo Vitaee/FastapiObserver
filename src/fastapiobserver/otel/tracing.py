@@ -113,15 +113,14 @@ def install_otel(
 
     # FastAPI 0.142+ traces requests itself, with spans for dependencies, the
     # endpoint and serialization; older versions need OpenTelemetry's instrumentation.
-    excluded_urls_str = build_excluded_urls_csv(settings)
+    excluded_urls = build_excluded_urls_csv(settings)
     trusted_proxy_policy = trusted_proxy_policy or TrustedProxyPolicy()
-    if not trace_natively(app, excluded_urls_str, trusted_proxy_policy):
-        instrument_kwargs: dict[str, Any] = {"tracer_provider": tracer_provider}
-        if excluded_urls_str is not None:
-            instrument_kwargs["excluded_urls"] = excluded_urls_str
+    if not trace_natively(app, excluded_urls, trusted_proxy_policy):
         import_otel_module(
             "opentelemetry.instrumentation.fastapi"
-        ).FastAPIInstrumentor.instrument_app(app, **instrument_kwargs)
+        ).FastAPIInstrumentor.instrument_app(
+            app, tracer_provider=tracer_provider, excluded_urls=excluded_urls
+        )
         build_stack = app.build_middleware_stack
         app.build_middleware_stack = (  # type: ignore[method-assign]
             lambda: UntrustedParentFilter(build_stack(), trusted_proxy_policy)

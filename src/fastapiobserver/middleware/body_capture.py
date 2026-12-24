@@ -34,4 +34,7 @@ class _BodyCapture:
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
 
+    def clear(self) -> None:
+        self._buffer.clear()
+
 __all__ = ["_BodyCapture"]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Annotated, Literal, Mapping, Self
+from typing import Annotated, ClassVar, Literal, Mapping, Self
 from urllib.parse import unquote
 
 from pydantic import (
@@ -16,7 +16,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings
 
 from ..utils import EnvLoadable, InternalSettingsBase
 
@@ -42,16 +41,44 @@ class _BaseOTelSettings(EnvLoadable, BaseModel):
     enabled: bool = False
     otlp_endpoint: str | None = None
     protocol: _Protocol = "grpc"
-    # The variables from_env() couldn't use, each with the reason.
+    # The variables that couldn't be used, each with the reason.
     _invalid_env_vars: dict[str, str] = PrivateAttr(default_factory=dict)
+    # What the specification has a variable for. The SDK itself reads the endpoints, and adds
+    # the resource attributes that aren't set here.
+    _standard_fields: ClassVar[frozenset[str]] = frozenset({"protocol"})
 
     @classmethod
     def from_env(cls) -> Self:
-        """Read the settings from the environment.
+        """Read the settings from the environment."""
+        env_settings, invalid = cls._read_env()
+        settings = cls(**env_settings.model_dump())
+        settings._invalid_env_vars = invalid
+        return settings
 
-        A value of an ``OTEL_*`` variable that can't be used counts as unset, as the
-        specification asks. Those variables are often set for every service at once, so
-        one that suits another service must not stop this app.
+    def with_standard_env(self) -> Self:
+        """These settings with the ``OTEL_*`` variables for what the code left open, and
+        off if ``OTEL_SDK_DISABLED`` is set, as OpenTelemetry's own classes treat them."""
+        env_settings, invalid = self._read_env(only_standard=True)
+        values = {
+            name: getattr(env_settings, name)
+            for name in self._standard_fields & env_settings.model_fields_set
+            if name not in self.model_fields_set
+        }
+        if env_settings.sdk_disabled:
+            values["enabled"] = False
+        settings = self.model_copy(update=values)
+        settings._invalid_env_vars = invalid
+        return settings
+
+    @classmethod
+    def _read_env(
+        cls, *, only_standard: bool = False
+    ) -> tuple[_BaseOTelEnvSettings, dict[str, str]]:
+        """What the environment says, and the ``OTEL_*`` variables that can't be used.
+
+        Those count as unset, as the specification asks. They are often set for every
+        service at once, so one that suits another service must not stop this app. With
+        *only_standard*, the same goes for ``OBS_*`` variables, which nobody asked for then.
         """
         env_class = cls._env_settings_class()
         invalid: dict[str, str] = {}
@@ -59,17 +86,24 @@ class _BaseOTelSettings(EnvLoadable, BaseModel):
             env_settings = env_class()
         except ValidationError as exc:
             invalid = {str(error["loc"][0]): error["msg"] for error in exc.errors()}
-            if not all(name.startswith("OTEL_") for name in invalid):
+            standard = {name: why for name, why in invalid.items() if name.startswith("OTEL_")}
+            if standard != invalid and not only_standard:
                 raise  # an OBS_* value, which can only be meant for this library
-            defaults = {
-                str(field.validation_alias): field.default
-                for field in env_class.model_fields.values()
+            unset = {
+                name: field
+                for name, field in env_class.model_fields.items()
                 if field.validation_alias in invalid
             }
-            env_settings = env_class(**defaults)
-        settings = cls(**env_settings.model_dump())
-        settings._invalid_env_vars = invalid
-        return settings
+            env_settings = env_class(
+                **{str(field.validation_alias): field.default for field in unset.values()}
+            )
+            env_settings.model_fields_set.difference_update(unset)
+            invalid = standard
+        return env_settings, invalid
+
+    @classmethod
+    def _env_settings_class(cls) -> type[_BaseOTelEnvSettings]:
+        raise NotImplementedError
 
 
 class OTelSettings(_BaseOTelSettings):
@@ -82,6 +116,7 @@ class OTelSettings(_BaseOTelSettings):
     environment: str | None = None
     trace_sampling_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
     extra_resource_attributes: dict[str, str] = Field(default_factory=dict)
+    _standard_fields: ClassVar[frozenset[str]] = frozenset({"protocol", "trace_sampling_ratio"})
 
     @field_validator("extra_resource_attributes", mode="before")
     @classmethod
@@ -89,7 +124,7 @@ class OTelSettings(_BaseOTelSettings):
         return parse_resource_attributes(value)
 
     @classmethod
-    def _env_settings_class(cls) -> type[BaseSettings]:
+    def _env_settings_class(cls) -> type[_BaseOTelEnvSettings]:
         return _OTelEnvSettings
 
 
@@ -106,7 +141,7 @@ class OTelLogsSettings(_BaseOTelSettings):
     logs_mode: Literal["local_json", "otlp", "both"] = "local_json"
 
     @classmethod
-    def _env_settings_class(cls) -> type[BaseSettings]:
+    def _env_settings_class(cls) -> type[_BaseOTelEnvSettings]:
         return _OTelLogsEnvSettings
 
 
@@ -114,9 +149,10 @@ class OTelMetricsSettings(_BaseOTelSettings):
     """Configuration for OTLP metrics export."""
 
     export_interval_millis: int = Field(default=60_000, gt=0)
+    _standard_fields: ClassVar[frozenset[str]] = frozenset({"protocol", "export_interval_millis"})
 
     @classmethod
-    def _env_settings_class(cls) -> type[BaseSettings]:
+    def _env_settings_class(cls) -> type[_BaseOTelEnvSettings]:
         return _OTelMetricsEnvSettings
 
 
