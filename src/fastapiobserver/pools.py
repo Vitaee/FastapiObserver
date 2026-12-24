@@ -18,6 +18,7 @@ from typing import Any
 
 from .diagnostics import report_diagnostic
 from .request_context import get_request_state
+from .utils import db_url_for_log
 
 _LOGGER = logging.getLogger("fastapiobserver.pools")
 # ponytail: fixed; make it a setting if once a minute is too noisy or too quiet.
@@ -39,7 +40,7 @@ def watch_thread_pool() -> None:
 def watch_db_pool(engine: Any) -> None:
     """Watch a sync SQLAlchemy engine's pool, if it has a limit (``QueuePool``)."""
     if callable(getattr(engine.pool, "checkedout", None)):
-        label = _db_pools[engine] = engine.url.render_as_string(hide_password=True)
+        label = _db_pools[engine] = db_url_for_log(engine.url)
         # Start its counter at zero: a series that first appears at one shows no
         # increase, and the first exhaustion would be missed by rate() and alerts.
         report_diagnostic("db.pool_exhausted", label, 0)

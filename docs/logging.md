@@ -171,11 +171,12 @@ The pool gauges and counters on `/metrics` are listed under [metrics](advanced.m
 | `event` | Structured request/diagnostic payload |
 | `error` | Structured exception payload (`type`, `message`, `stacktrace`, `fingerprint`) |
 
-Exception payloads include `error.fingerprint` (a 128-bit digest of the exception type and normalized call frames, excluding dynamic message text and line numbers) and automatically strip credentials from URLs in `error.message` and `error.stacktrace` (`postgresql://***:***@db/app`).
+Exception payloads include `error.fingerprint` (a 128-bit digest of the exception type and normalized call frames, excluding dynamic message text and line numbers) and mask URL credentials and the values that database and validation errors repeat in `error.message` and `error.stacktrace`. See [what redaction covers](security.md#what-redaction-covers). Either text loses its middle when it is longer than 32 KiB.
 
 ## Output, Queue, and Shutdown Behavior
 
 - Local JSON logs write to `stdout` by default; set `OBS_LOG_DIR` for rotating file logs, or `logs_mode` (`local_json`, `otlp`, `both`) when OTel logs are enabled.
 - Uvicorn logs route through the same queue, and duplicate `uvicorn.access` lines are suppressed automatically.
 - The bounded in-memory queue supports `drop_oldest` (default), `drop_newest`, and `block`, with per-sink circuit breakers. See [bounded queue](advanced.md#bounded-queue-and-overflow-policy) and [sink circuit breaker](advanced.md#sink-circuit-breaker).
+- HTTPX's `INFO` line for each call is off, because [its URL can hold a key](security.md#what-redaction-covers). `logging.getLogger("httpx").setLevel(logging.INFO)` turns it on.
 - `flush_logging(timeout_seconds=5.0)` and `shutdown_logging()` drain queued records cleanly when the FastAPI lifespan ends or at process exit (`atexit`).

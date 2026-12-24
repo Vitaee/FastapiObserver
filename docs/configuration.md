@@ -81,8 +81,8 @@ Notes:
 | Variable | Default | Description |
 |---|---|---|
 | `OBS_REDACTION_PRESET` | - | `strict`, `pci`, `gdpr` |
-| `OBS_REDACTED_FIELDS` | built-in list | CSV keys to redact |
-| `OBS_REDACTED_HEADERS` | built-in list | CSV headers to redact |
+| `OBS_REDACTED_FIELDS` | - | CSV keys to redact, added to the built-in or preset list |
+| `OBS_REDACTED_HEADERS` | - | CSV headers to redact, added to the built-in or preset list |
 | `OBS_REDACTION_MODE` | `mask` | `mask`, `hash`, `drop` |
 | `OBS_MASK_TEXT` | `***` | Mask replacement text |
 | `OBS_REDACTION_HASH_KEY` | random per process | HMAC key for `hash` mode. Set it so the same value gets the same hash in every worker and after restarts |

@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from ..config import ObservabilitySettings
+from ..utils import endpoint_for_log
 from .lifecycle import flush_on_app_shutdown
 from .resource import (
     build_otlp_exporter,
@@ -69,7 +70,7 @@ def install_otel_metrics(
             extra={
                 "event": {
                     "provider_class": meter_provider.__class__.__name__,
-                    "otlp_endpoint": otel_metrics_settings.otlp_endpoint,
+                    "otlp_endpoint": endpoint_for_log(otel_metrics_settings.otlp_endpoint),
                 },
                 "_skip_enrichers": True,
             },
@@ -80,7 +81,7 @@ def install_otel_metrics(
         "otel.metrics.installed",
         extra={
             "event": {
-                "endpoint": otel_metrics_settings.otlp_endpoint or "default",
+                "endpoint": endpoint_for_log(otel_metrics_settings.otlp_endpoint) or "default",
                 "protocol": otel_metrics_settings.protocol,
                 "export_interval_millis": otel_metrics_settings.export_interval_millis,
                 "provider_class": meter_provider.__class__.__name__,

@@ -13,8 +13,10 @@ from .._version import __version__
 from ..config import ObservabilitySettings
 from ..plugins import apply_log_enrichers
 from ..request_context import get_request_id, get_span_id, get_trace_id, get_user_context
-from ..security import SecurityPolicy, sanitize_record, strip_url_credentials
+from ..security import SecurityPolicy, sanitize_record
+from ..security.redaction import redact_error_text
 from ..utils import lazy_import
+from .queueing import MAX_MESSAGE_CHARS
 from .volume import count_log_bytes
 
 orjson: Any
@@ -151,17 +153,25 @@ def _build_structured_error(
 
     exc_type, exc_value, exc_tb = exc_info
     error_type = exc_type.__name__ if exc_type is not None else "Exception"
-    # Connection errors repeat the URL they failed on, password included.
-    error_message = strip_url_credentials(str(exc_value)) if exc_value is not None else ""
-    stacktrace = strip_url_credentials(formatter.formatException(exc_info))
-    fingerprint = _generate_error_fingerprint(error_type, exc_tb)
-
     return {
         "type": error_type,
-        "message": error_message,
-        "stacktrace": stacktrace,
-        "fingerprint": fingerprint,
+        "message": _error_text(str(exc_value)) if exc_value is not None else "",
+        "stacktrace": _error_text(formatter.formatException(exc_info)),
+        "fingerprint": _generate_error_fingerprint(error_type, exc_tb),
     }
+
+
+def _error_text(text: str) -> str:
+    """*text* redacted, and without its middle if it's longer than a log message may be.
+
+    A stack trace starts with where the error came from and ends with what it was.
+    """
+    text = redact_error_text(text)
+    cut = len(text) - MAX_MESSAGE_CHARS
+    if cut <= 0:
+        return text
+    half = MAX_MESSAGE_CHARS // 2
+    return f"{text[:half]}... [{cut} characters cut] ...{text[-half:]}"
 
 
 def _generate_error_fingerprint(error_type: str, exc_tb: TracebackType | None) -> str:

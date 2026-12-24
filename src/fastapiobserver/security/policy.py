@@ -195,6 +195,13 @@ class SecurityPolicy(EnvLoadable, BaseModel):
         if preset_name:
             base = cls.from_preset(preset_name)
 
+        for field_name in ("redacted_fields", "redacted_headers"):
+            if field_name in overrides:
+                # Added to the list, not in place of it: naming one more field must
+                # not unmask passwords. SecurityPolicy(...) in code sets an exact list.
+                names = (*getattr(base, field_name), *overrides[field_name])
+                overrides[field_name] = tuple(dict.fromkeys(names))
+
         if not overrides:
             return base
         return base.model_copy(update=overrides)

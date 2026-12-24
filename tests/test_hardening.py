@@ -14,7 +14,9 @@ from fastapiobserver.logging.circuit_breaker import SinkCircuitBreakerHandler
 from fastapiobserver.logging.formatter import StructuredJsonFormatter
 from fastapiobserver.logging.queueing import LogQueueTelemetry, OverflowPolicyQueueHandler
 from fastapiobserver.middleware import RequestLoggingMiddleware
-from fastapiobserver.otel.tracing import install_otel
+from fastapiobserver.otel import (
+    OTelLogsSettings, OTelMetricsSettings, install_otel, install_otel_logs, install_otel_metrics,
+)
 from fastapiobserver.request_context import RequestState
 
 
@@ -35,6 +37,24 @@ def test_existing_provider_warning_removes_endpoint_secrets(preset, caplog):
     record = next(r for r in caplog.records if r.msg == "otel.external_provider.detected")
     payload = json.loads(formatter.format(record))
     assert payload["event"]["otlp_endpoint"] == "https://collector.test/v1/traces"
+
+
+def test_metric_and_log_export_lines_remove_endpoint_secrets(caplog):
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    metrics.set_meter_provider(MeterProvider())
+    export = {"enabled": True, "protocol": "http/protobuf",
+              "otlp_endpoint": "https://user:SECRET@collector.test/otlp?token=QUERY#FRAG"}
+    with caplog.at_level(logging.INFO):
+        install_otel_metrics(ObservabilitySettings(), OTelMetricsSettings(**export))
+        install_otel_logs(ObservabilitySettings(), OTelLogsSettings(logs_mode="both", **export))
+    events = {record.msg: record.event for record in caplog.records}
+    assert [
+        events["otel.metrics.external_provider.detected"]["otlp_endpoint"],
+        events["otel.metrics.installed"]["endpoint"],
+        events["otel.logs.installed"]["endpoint"],
+    ] == ["https://collector.test/otlp"] * 3
 
 
 def test_sink_failure_never_dumps_original_message_or_arguments():

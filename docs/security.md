@@ -23,23 +23,42 @@ A name is also masked when it holds a configured name as whole words, split at
 `passwordConfirmation` and `password2`; `token` covers `id_token`, `accessToken`
 and `X-Auth-Token`; `api_key` covers `x_api_key`. Part of a word does not match:
 `max_tokens`, `tokenizer`, `passwordless` and `secretary` stay visible. This can
-mask a harmless field such as `token_type` or `password_changed_at`; the names
-you add with `OBS_REDACTED_FIELDS` match the same way.
+mask a harmless field such as `token_type` or `password_changed_at`.
 
-URL user/password pairs such as `postgresql://user:password@db/app` are replaced
-with `postgresql://***:***@db/app` in request exception summaries, JSON
-`error.message` / `error.stacktrace`, and the library's OTLP exception attributes.
-This is a specific credential pattern, not a general URL or secret scanner.
-It does not remove query tokens, arbitrary API keys, email addresses, phone
-numbers or card numbers from free text. Regular log messages, arbitrary string
-values and exception text outside that URL pattern can still contain them.
+`OBS_REDACTED_FIELDS` and `OBS_REDACTED_HEADERS` add names to the built-in or preset
+list, and those match the same way. To set the exact list, pass
+`SecurityPolicy(redacted_fields=...)` in code.
+
+Exception text has no field names, so known patterns are masked instead. This covers
+request exception summaries, JSON `error.message` / `error.stacktrace`, and the
+library's OTLP exception attributes:
+
+- URL user/password pairs: `postgresql://user:password@db/app` becomes
+  `postgresql://***:***@db/app`.
+- Values that database errors repeat: SQLAlchemy's `[parameters: ...]`, the
+  conflicting key or refused row in PostgreSQL errors, and the duplicate value in
+  MySQL and SQL Server errors.
+- Input that Pydantic or FastAPI's response validation rejected: `input_value=...`
+  and `'input': ...`.
+
+These are specific patterns, not a general secret scanner. They do not remove query
+tokens, arbitrary API keys, email addresses, phone numbers or card numbers from other
+text. Regular log messages, arbitrary string values and exception text outside these
+patterns can still contain them.
+
+HTTPX logs the full URL of every call at `INFO`, and its path or query can hold a key.
+The default logging pipeline sets the `httpx` and `httpx2` loggers to `WARNING`, unless
+your application gave them a level.
 
 The `pci` and `gdpr` presets extend the configured field names and masking rules.
 They do not detect every occurrence of personal or payment data and do not
 establish regulatory compliance. Keep body capture off unless you need it.
 
 These protections cover the library's own output paths. Independently configured
-handlers and exporters require their own sanitizer.
+handlers and exporters require their own sanitizer. So do spans that OpenTelemetry's
+instrumentations record: the SQLAlchemy one sets a failed query's span status to the
+database's error message, which on PostgreSQL can hold the conflicting key.
+
 
 ### Keep your own sanitizer
 

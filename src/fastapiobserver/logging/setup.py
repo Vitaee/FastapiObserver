@@ -19,6 +19,8 @@ from .queueing import DrainingQueueListener, OverflowPolicyQueueHandler, _LOG_QU
 
 _LOGGER = logging.getLogger("fastapiobserver.logging")
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# These log each call's full URL at INFO, and its path or query can hold a key.
+_HTTP_CLIENT_LOGGERS = ("httpx", "httpx2")
 
 
 def get_managed_output_handlers() -> list[logging.Handler]:
@@ -231,6 +233,10 @@ def setup_logging(
             uvicorn_logger = logging.getLogger(name)
             uvicorn_logger.handlers = []
             uvicorn_logger.propagate = True
+        for name in _HTTP_CLIENT_LOGGERS:
+            client_logger = logging.getLogger(name)
+            if client_logger.level == logging.NOTSET:  # a level the application set stays
+                client_logger.setLevel(logging.WARNING)
 
 
 def set_log_level(level: int) -> None:

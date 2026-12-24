@@ -5,14 +5,18 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 from starlette.types import Scope
 
+from ..logging.queueing import MAX_MESSAGE_CHARS
 from ..request_context import UNMATCHED_ROUTE, RequestState, get_request_state, route_template
-from ..security import SecurityPolicy, strip_url_credentials
-from ..security.redaction import redact_body
+from ..security import SecurityPolicy
+from ..security.redaction import redact_body, redact_error_text
 
 
 def _sanitize_exception_message(msg: str, *, max_length: int = 512) -> str:
-    """Strip credential patterns (e.g. ``://user:pass@``) from exception text."""
-    return strip_url_credentials(msg)[:max_length]
+    """Exception text without credentials or data values, cut to *max_length*.
+
+    Cut before too: this runs on the event loop, and a message can be megabytes long.
+    """
+    return redact_error_text(msg[:MAX_MESSAGE_CHARS])[:max_length]
 
 class _RequestEventBuilder:
     def __init__(self, policy: SecurityPolicy) -> None:

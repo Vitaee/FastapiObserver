@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from types import SimpleNamespace
 
 import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx2
 import pytest
+from sqlalchemy.engine import make_url
 
 from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver import pools
@@ -92,7 +92,7 @@ class _Engine:
 
     def __init__(self, pool: _QueuePool) -> None:
         self.pool = pool
-        self.url = SimpleNamespace(render_as_string=lambda hide_password: "postgresql://app@db/orders")
+        self.url = make_url("postgresql://app:s3cret@db/orders?password=s3cret")
 
 
 def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> None:
@@ -105,7 +105,7 @@ def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> N
         return {}
 
     install_observability(app, ObservabilitySettings(), metrics_enabled=True, db_engine=engine)
-    exhausted = {"engine": "postgresql://app@db/orders"}
+    exhausted = {"engine": "postgresql://app:***@db/orders"}
     name = "fastapiobserver_db_pool_exhausted_total"
     # Present before the first exhaustion, so that one shows as an increase.
     assert prometheus_client.REGISTRY.get_sample_value(name, exhausted) is not None
@@ -119,13 +119,14 @@ def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> N
 
     [warning] = _warnings(caplog, "db.pool_exhausted")
     assert warning.event == {  # type: ignore[attr-defined]
-        "engine": "postgresql://app@db/orders",
+        "engine": "postgresql://app:***@db/orders",
         "checked_out": 3,
         "limit": 3,
     }
     metrics = prometheus_client.generate_latest().decode()
-    assert 'fastapiobserver_db_pool_checked_out{engine="postgresql://app@db/orders"} 3.0' in metrics
-    assert 'fastapiobserver_db_pool_limit{engine="postgresql://app@db/orders"} 3.0' in metrics
+    label = 'engine="postgresql://app:***@db/orders"'
+    assert f"fastapiobserver_db_pool_checked_out{{{label}}} 3.0" in metrics
+    assert f"fastapiobserver_db_pool_limit{{{label}}} 3.0" in metrics
     assert _counted("fastapiobserver_db_pool_exhausted_total", **exhausted) - counted == 2
 
 

@@ -33,6 +33,11 @@ def endpoint_for_log(endpoint: str | None) -> str | None:
         return "<invalid-endpoint>"
 
 
+def db_url_for_log(url: Any) -> str:
+    """A SQLAlchemy URL without its password, or its query, which can hold one too."""
+    return str(url.set(query={}).render_as_string(hide_password=True))
+
+
 def normalize_path(path: str, *, default: str = "/") -> str:
     candidate = path.strip() if isinstance(path, str) else ""
     candidate = candidate or default

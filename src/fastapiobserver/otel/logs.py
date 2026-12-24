@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from ..config import ObservabilitySettings
 from ..logging.formatter import _build_structured_error
 from ..security import SecurityPolicy, sanitize_record
+from ..utils import endpoint_for_log
 from .lifecycle import flush_on_app_shutdown
 from .resource import (
     build_otlp_exporter,
@@ -183,7 +184,7 @@ def install_otel_logs(
         extra={
             "event": {
                 "logs_mode": otel_logs_settings.logs_mode,
-                "endpoint": otel_logs_settings.otlp_endpoint or "default",
+                "endpoint": endpoint_for_log(otel_logs_settings.otlp_endpoint) or "default",
                 "provider_class": logger_provider.__class__.__name__,
             },
             "_skip_enrichers": True,

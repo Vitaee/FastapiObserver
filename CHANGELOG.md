@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- `OBS_REDACTED_FIELDS` and `OBS_REDACTED_HEADERS` add names to the built-in or preset list instead of replacing it. Before, `OBS_REDACTED_FIELDS=ssn` left passwords and tokens visible. `SecurityPolicy(redacted_fields=...)` in code still sets the exact list.
+- The default logging pipeline sets the `httpx` and `httpx2` loggers to `WARNING`, unless the application gave them a level. They log the full URL of every call at `INFO`, and its path or query can hold a key. `logging.getLogger("httpx").setLevel(logging.INFO)` brings the lines back.
+
+### Fixed
+- An exception message or stack trace longer than 32 KiB loses its middle, with `... [N characters cut] ...` in its place. A failed response with 5,000 items wrote a 1.5 MB line; Loki discards lines over 256 KB by default.
+
+### Security
+- The query string of a database URL, which can hold a password, as SQL Server's `odbc_connect` does, is no longer in the `engine` label of the pool metrics, the `db.pool_exhausted` warning or the `db_tracing.instrumented` line. Engines whose URLs are otherwise the same now share one series, which adds up their pools. Two engines with the same URL used to give two conflicting series.
+- Database and validation errors no longer put data into the logs. SQLAlchemy's bound parameters, the conflicting key or refused row in PostgreSQL errors, the duplicate value in MySQL and SQL Server errors, and the input that Pydantic or FastAPI's response validation rejected are masked in exception messages, stack traces and the library's OTLP exception attributes.
+- The startup lines about OTLP metric and log export leave out credentials in the endpoint's URL, as the one about traces already did.
+
 ## [2.5.1] - 2026-11-22
 
 ### Added
