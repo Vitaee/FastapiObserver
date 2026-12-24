@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import logging
 import os
@@ -20,6 +19,7 @@ import fastapiobserver
 from fastapiobserver import ObservabilitySettings
 from fastapiobserver.library_metrics import Metric
 from fastapiobserver.logging import setup_logging
+from fastapiobserver.otel.resource import import_otel_module
 
 SRC = str(Path(fastapiobserver.__file__).resolve().parents[1])
 
@@ -60,15 +60,23 @@ def run_lifespan(app: Any) -> None:
     asyncio.run(cycle())
 
 
+def import_otel_logs(name: str) -> Any:
+    """An OpenTelemetry logs module, which has an underscore before version 1.46."""
+    try:
+        return import_otel_module(name, name.replace(".log", "._log", 1))
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+
+
 def reset_otel_providers() -> None:
     """Shut down and unset the global tracer, logger and meter providers."""
-    for module_name, attr in (
-        ("opentelemetry.trace", "_TRACER_PROVIDER"),
-        ("opentelemetry._logs._internal", "_LOGGER_PROVIDER"),
-        ("opentelemetry.metrics._internal", "_METER_PROVIDER"),
+    for attr, *names in (
+        ("_TRACER_PROVIDER", "opentelemetry.trace"),
+        ("_LOGGER_PROVIDER", "opentelemetry.logs._internal", "opentelemetry._logs._internal"),
+        ("_METER_PROVIDER", "opentelemetry.metrics._internal"),
     ):
         try:
-            module = importlib.import_module(module_name)
+            module = import_otel_module(*names)
         except Exception:
             continue
         provider = getattr(module, attr, None)

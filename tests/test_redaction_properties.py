@@ -17,6 +17,7 @@ from fastapiobserver.middleware.body_capture import _BodyCapture
 from fastapiobserver.middleware.events import _RequestEventBuilder
 from fastapiobserver.security import SecurityPolicy
 from fastapiobserver.security.redaction import sanitize_record
+from tests.helpers import import_otel_logs
 
 
 @given(values=st.dictionaries(st.one_of(st.text(max_size=30), st.integers()),
@@ -93,8 +94,8 @@ def test_generated_bodies_and_context_are_redacted_in_json(mode, case):
 @settings(max_examples=40, deadline=None)
 @given(case=captured_secrets())
 def test_generated_bodies_and_context_are_redacted_in_real_otlp_records(mode, case):
-    sdk = pytest.importorskip("opentelemetry.sdk._logs")
-    export = pytest.importorskip("opentelemetry.sdk._logs.export")
+    sdk = import_otel_logs("opentelemetry.sdk.logs")
+    export = import_otel_logs("opentelemetry.sdk.logs.export")
     from opentelemetry.instrumentation.logging.handler import LoggingHandler
     from fastapiobserver.otel.logs import _SanitizingOTLPLogHandler
     body, secret = case

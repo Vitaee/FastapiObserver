@@ -29,7 +29,7 @@ def create_otel_resource(
 _OTLP_EXPORTERS = {
     "traces": ("trace_exporter", "OTLPSpanExporter"),
     "metrics": ("metric_exporter", "OTLPMetricExporter"),
-    "logs": ("_log_exporter", "OTLPLogExporter"),
+    "logs": ("log_exporter", "OTLPLogExporter"),
 }
 
 
@@ -40,10 +40,9 @@ def build_otlp_exporter(
     """Build the OTLP exporter for ``signal`` over the configured protocol."""
     module_name, class_name = _OTLP_EXPORTERS[signal]
     transport = "http" if settings.protocol == "http/protobuf" else "grpc"
-    exporter_cls = getattr(
-        import_otel_module(f"opentelemetry.exporter.otlp.proto.{transport}.{module_name}"),
-        class_name,
-    )
+    package = f"opentelemetry.exporter.otlp.proto.{transport}"
+    module = import_otel_module(f"{package}.{module_name}", f"{package}._{module_name}")
+    exporter_cls = getattr(module, class_name)
     endpoint = _normalize_otlp_endpoint_for_signal(
         settings.otlp_endpoint, settings.protocol, http_path=f"/v1/{signal}"
     )
@@ -55,11 +54,18 @@ def build_otlp_exporter(
 # ---------------------------------------------------------------------------
 
 
-def import_otel_module(name: str) -> ModuleType:
+def import_otel_module(name: str, former_name: str | None = None) -> ModuleType:
+    """Import an OpenTelemetry module, by its former name if the installed version has that.
+
+    OpenTelemetry 1.46 dropped the underscore from its logs modules, and warns when they
+    are imported by the names they had.
+    """
     try:
         module: ModuleType = lazy_import(name, package_hint="fastapi-observer[otel]")
         return module
     except RuntimeError as exc:
+        if former_name is not None:
+            return import_otel_module(former_name)
         raise RuntimeError(
             "OpenTelemetry support requires `pip install fastapi-observer[otel]`"
         ) from exc

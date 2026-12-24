@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Collection
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
@@ -28,7 +26,7 @@ from fastapiobserver.otel import (
 from fastapiobserver.polled_metrics import POLLED_METRICS
 import fastapiobserver.otel as otel_module
 import fastapiobserver.otel.resource as otel_resource_module
-from tests.helpers import prometheus_name
+from tests.helpers import import_otel_logs, prometheus_name
 
 
 def _without_opentelemetry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,7 +137,7 @@ def test_grpc_otlp_endpoint_rejects_an_http_signal_path(normalize, path) -> None
 
 
 def test_http_logs_endpoint_gets_default_logs_path() -> None:
-    pytest.importorskip("opentelemetry.exporter.otlp.proto.http._log_exporter")
+    import_otel_logs("opentelemetry.exporter.otlp.proto.http.log_exporter")
     from fastapiobserver.otel import OTelLogsSettings
     from fastapiobserver.otel.resource import build_otlp_exporter
 
@@ -206,22 +204,13 @@ def _on_metrics(names: Collection[str]) -> dict[tuple[str, tuple[tuple[str, str]
     }
 
 
-def test_library_metrics_have_the_documented_names_over_otlp_and_on_metrics(
+def test_library_metrics_have_the_same_names_over_otlp_and_on_metrics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     reader = _metric_reader()
-    guide = (Path(__file__).parents[1] / "docs/advanced.md").read_text(encoding="utf-8")
-    documented = {
-        name: tuple(labels.split(", ")) if labels else ()
-        for name, labels in re.findall(r"^- `(fastapiobserver_\w+)(?:\{(.+?)\})?`", guide, re.M)
-    }
     reported = {
         prometheus_name(name, metric): metric.labels for name, metric in LIBRARY_METRICS.items()
     }
-    polled = {
-        prometheus_name(name, metric): metric.labels for name, metric in POLLED_METRICS.items()
-    }
-    assert documented == reported | polled
 
     # As in the master process of Gunicorn's --preload: no app has started, so there are
     # no pools or queue to add to those of the workers.

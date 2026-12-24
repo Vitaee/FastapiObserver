@@ -45,6 +45,7 @@ All notable changes to this project will be documented in this file.
 - `/metrics?name[]=…` finds the pool, log queue and circuit breaker metrics. It returned nothing for them.
 - With several apps in one process, `/metrics` lists each database and thread pool once. Every app added another copy.
 - The plugin guide's example log filter works. It looked for the path in the message, which is `request.completed` for every request.
+- OTLP log export uses the names that OpenTelemetry 1.46 gave its logs modules. The former ones warn on import and will be removed, which would have turned the export off.
 - A `NaN` or infinite number in a log line is written as `null`. JSON has neither, so the line could not be parsed.
 
 ### Security

@@ -2,7 +2,7 @@ name: Upstream
 
 # Runs the checks against the newest OpenTelemetry and prometheus_client
 # releases, pre-releases included. The library relies on some of their
-# internals (the OTel logs SDK is still private), so a breaking change should
+# internals (such as the OTel log handler), so a breaking change should
 # fail here before users upgrade into it.
 on:
   schedule:

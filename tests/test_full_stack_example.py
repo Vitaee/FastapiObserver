@@ -304,6 +304,19 @@ def test_alerts_and_grafana_dashboard_cover_all_diagnostic_metrics() -> None:
     assert diagnostic_counters <= set(re.findall(r"fastapiobserver_[a-z0-9_]+", dashboard_text))
 
 
+def test_the_metrics_reference_lists_every_library_metric_with_its_labels() -> None:
+    guide = (ROOT / "docs/advanced.md").read_text(encoding="utf-8")
+    documented = {
+        name: tuple(labels.split(", ")) if labels else ()
+        for name, labels in re.findall(r"^- `(fastapiobserver_\w+)(?:\{(.+?)\})?`", guide, re.M)
+    }
+
+    assert documented == {
+        prometheus_name(name, metric): metric.labels
+        for name, metric in (LIBRARY_METRICS | POLLED_METRICS).items()
+    }
+
+
 def test_batched_query_returns_the_same_data_with_one_query(demo_server) -> None:
     base_url, log_path = demo_server
     with httpx2.Client(base_url=base_url) as client:

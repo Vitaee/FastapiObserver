@@ -117,9 +117,11 @@ def install_otel_logs(
         return None
 
     try:
-        otel_logs_sdk = import_otel_module("opentelemetry.sdk._logs")
-        otel_logs_export = import_otel_module("opentelemetry.sdk._logs.export")
-        otel_log_api = import_otel_module("opentelemetry._logs")
+        otel_logs_sdk = import_otel_module("opentelemetry.sdk.logs", "opentelemetry.sdk._logs")
+        otel_logs_export = import_otel_module(
+            "opentelemetry.sdk.logs.export", "opentelemetry.sdk._logs.export"
+        )
+        otel_log_api = import_otel_module("opentelemetry.logs", "opentelemetry._logs")
         otel_log_handler = import_otel_module("opentelemetry.instrumentation.logging.handler")
     except RuntimeError:
         _LOGGER.warning(

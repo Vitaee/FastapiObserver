@@ -18,7 +18,7 @@ from fastapiobserver.otel import OTelLogsSettings
 from fastapiobserver.otel.logs import _SanitizingOTLPLogHandler
 from fastapiobserver.security import SecurityPolicy
 from fastapiobserver.config import ObservabilitySettings
-from tests.helpers import Collector, run_lifespan
+from tests.helpers import Collector, import_otel_logs, run_lifespan
 
 
 def test_otlp_mode_requires_handler(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -98,7 +98,7 @@ def test_captured_bodies_are_redacted_in_json_and_otlp_logs(
     from fastapiobserver.logging import shutdown_logging
     import fastapiobserver.otel.logs as otel_logs_module
 
-    export = pytest.importorskip("opentelemetry.sdk._logs.export")
+    export = import_otel_logs("opentelemetry.sdk.logs.export")
     exporter = export.InMemoryLogRecordExporter()
     monkeypatch.setattr(otel_logs_module, "build_otlp_exporter", lambda *_: exporter)
     app = FastAPI()
@@ -139,7 +139,7 @@ def test_captured_bodies_are_redacted_in_json_and_otlp_logs(
 def _install_otlp_logs_app(
     monkeypatch: pytest.MonkeyPatch, app: FastAPI, logs_mode: str = "otlp"
 ) -> Any:
-    in_memory = pytest.importorskip("opentelemetry.sdk._logs.export")
+    in_memory = import_otel_logs("opentelemetry.sdk.logs.export")
     import fastapiobserver.otel.logs as otel_logs_module
 
     exporter = in_memory.InMemoryLogRecordExporter()

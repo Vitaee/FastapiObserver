@@ -22,6 +22,7 @@ from fastapiobserver import (
     install_observability,
     set_user_context,
 )
+from tests.helpers import import_otel_logs
 
 
 class _JsonFormatter(logging.Formatter):
@@ -213,9 +214,9 @@ def test_application_owned_otel_providers_export_each_event_once(
     memory_spans = pytest.importorskip(
         "opentelemetry.sdk.trace.export.in_memory_span_exporter"
     )
-    logs = pytest.importorskip("opentelemetry._logs")
-    logs_sdk = pytest.importorskip("opentelemetry.sdk._logs")
-    logs_export = pytest.importorskip("opentelemetry.sdk._logs.export")
+    logs = import_otel_logs("opentelemetry.logs")
+    logs_sdk = import_otel_logs("opentelemetry.sdk.logs")
+    logs_export = import_otel_logs("opentelemetry.sdk.logs.export")
     log_handler = pytest.importorskip("opentelemetry.instrumentation.logging.handler")
     metrics = pytest.importorskip("opentelemetry.metrics")
     metrics_sdk = pytest.importorskip("opentelemetry.sdk.metrics")

@@ -13,6 +13,7 @@ import pytest
 
 from fastapiobserver import OTelSettings, ObservabilitySettings, install_observability
 from fastapiobserver.otel import OTelLogsSettings, OTelMetricsSettings, install_otel_metrics
+from tests.helpers import import_otel_logs
 
 
 @contextmanager
@@ -137,7 +138,7 @@ def test_latency_buckets_apply_to_the_servers_histogram_over_otlp() -> None:
 def test_exporting_debug_logs_does_not_create_more_logs_to_export() -> None:
     # At DEBUG, urllib3 logs each export request. Exported in turn, these lines kept
     # a flush going for as long as the Collector answered.
-    pytest.importorskip("opentelemetry.exporter.otlp.proto.http._log_exporter")
+    import_otel_logs("opentelemetry.exporter.otlp.proto.http.log_exporter")
     app = _app()
     with _collector() as (endpoint, received):
         install_observability(
