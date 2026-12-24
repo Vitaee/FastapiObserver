@@ -32,7 +32,8 @@ and exceptions. Body-capture controls and captured-body masking still apply,
 but `SecurityPolicy` does not sanitize the application's output handlers.
 `OBS_LOG_*` pipeline controls (levels, sampling, held logs, files, queues and
 sinks), registered log filters/enrichers and `otel_logs_settings` do not configure
-the application pipeline. Runtime-control requests to change log levels return `409`.
+the application pipeline. `OBS_LOG_EXCLUDE_PATHS` does apply, because it decides which
+request lines are logged at all. Runtime-control requests to change log levels return `409`.
 Request metrics, database/HTTP diagnostics, the event-loop watchdog and optional
 tracing and metric export remain available; see
 [OpenTelemetry ownership](opentelemetry.md#application-owned-logging-and-opentelemetry).
@@ -113,6 +114,19 @@ OBS_LOG_SLOW_REQUEST_MS=1000    # Always keep requests >= 1000 ms
 - Prometheus metrics still count every request.
 - WebSocket sessions are not sampled. A session can stay open for hours, so its lines are written as they happen.
 - Decisions use OpenTelemetry's `TraceIdRatioBased` rule when a `trace_id` is present, or a hash of `request_id` otherwise, keeping whole requests aligned across services.
+
+## Leaving out health checks
+
+Probes and metric scrapes can write most of an app's request lines. To leave them out:
+
+```bash
+OBS_LOG_EXCLUDE_PATHS=/health,/metrics
+```
+
+- Requests to these paths write no `request.completed` line. A request that ends with a `4xx`, a `5xx` or an exception, or takes `OBS_LOG_SLOW_REQUEST_MS` or longer, still writes its line.
+- An entry is a full path or a route template, such as `/jobs/{job_id}`, with or without a trailing slash. `/health` does not match `/healthcare`.
+- Lines your own code logs during these requests are still written.
+- Metrics and traces have lists of their own: [`OBS_METRICS_EXCLUDE_PATHS`](configuration.md#metrics) and `OBS_OTEL_EXCLUDED_URLS`.
 
 ## Calls that block the event loop
 

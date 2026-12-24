@@ -45,7 +45,8 @@ def snapshot() -> dict[str, Any]:
         }
     # Additive settings have their own contract tests. Retain exact comparison
     # for every setting frozen from the 2.2.1 tag.
-    settings["ObservabilitySettings"].pop("slow_query_ms", None)
+    for name in ("slow_query_ms", "log_exclude_paths"):
+        settings["ObservabilitySettings"].pop(name, None)
 
     payloads = []
     formatter = observer.StructuredJsonFormatter(observer.ObservabilitySettings())

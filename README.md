@@ -129,6 +129,7 @@ Requires Python 3.11 or newer.
 | `OBS_APP_NAME`, `OBS_SERVICE_NAME`, `OBS_ENVIRONMENT`, `OBS_APP_VERSION` | `orders-api`, `orders`, `production`, `2.3.1` | Added to every log line |
 | `OBS_METRICS_ENABLED` | `true` | Serves Prometheus metrics at `/metrics` (needs `[prometheus]`) |
 | `OBS_OTEL_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT` | `true`, `http://collector:4317` | Sends traces over OTLP and adds `trace_id` to logs (needs `[otel]`) |
+| `OBS_LOG_EXCLUDE_PATHS` | `/health,/metrics` | Leaves requests to these paths out of the logs, unless they fail or are slow |
 | `OBS_REDACTION_PRESET` | `strict`, `pci`, `gdpr` | Chooses which fields and headers are masked |
 | `OBS_PROFILE` | `development`, `production` | Sensible defaults: `production` sets `INFO` logs, a larger log queue, the `strict` preset and the event-loop watchdog |
 

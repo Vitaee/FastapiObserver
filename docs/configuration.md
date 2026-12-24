@@ -65,7 +65,8 @@ Notes:
 | `OBS_LOG_LEVEL` | `INFO` | Root log level |
 | `OBS_LOG_LEVEL_ON_ERROR` | - | A lower level, such as `DEBUG`, for requests that fail: their lines at this level are held and written only if the request ends in a 5xx or an unhandled exception. See [debug logs for failed requests](logging.md#debug-logs-for-failed-requests) |
 | `OBS_LOG_SAMPLE_RATE` | `1.0` | Share of requests whose `INFO` and lower lines are written, chosen by trace ID. Failed and slow requests, and `WARNING` and higher lines, are always written. See [sampling request logs](logging.md#sampling-request-logs) |
-| `OBS_LOG_SLOW_REQUEST_MS` | `1000` | With sampling, requests that take at least this long are written in full |
+| `OBS_LOG_EXCLUDE_PATHS` | - | Paths or route templates whose requests write no `request.completed` line, such as `/health,/metrics`. Failed and slow requests still write theirs. See [leaving out health checks](logging.md#leaving-out-health-checks) |
+| `OBS_LOG_SLOW_REQUEST_MS` | `1000` | Requests that take at least this long are written in full, whatever `OBS_LOG_SAMPLE_RATE` and `OBS_LOG_EXCLUDE_PATHS` say |
 | `OBS_LOOP_BLOCK_THRESHOLD_MS` | `250` with the `production` profile, off otherwise | Write `event_loop.blocked`, with the stack of the blocking call, when the event loop doesn't run for this many milliseconds. See [calls that block the event loop](logging.md#calls-that-block-the-event-loop) |
 | `OBS_SLOW_QUERY_MS` | `1000` | Tag a request with `db.slow_query` when one SQLAlchemy statement takes at least this many milliseconds |
 | `OBS_LOG_DIR` | - | Also write the logs to `app.log` in this directory, rotated at 10 MB with five backups. Worker processes can share it, except on Windows |

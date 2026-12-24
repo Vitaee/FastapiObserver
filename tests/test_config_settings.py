@@ -82,6 +82,7 @@ def test_observability_settings_normalize_values() -> None:
         metrics_backend=" CUSTOM_BACKEND ",
         metrics_path="metrics/",
         metrics_exclude_paths=("health", "/docs/", "/openapi.json"),
+        log_exclude_paths={"health/"},
     )
 
     assert settings.log_level == "DEBUG"
@@ -94,6 +95,7 @@ def test_observability_settings_normalize_values() -> None:
     assert settings.metrics_backend == "custom_backend"
     assert settings.metrics_path == "/metrics"
     assert settings.metrics_exclude_paths == ("/health", "/docs", "/openapi.json")
+    assert settings.log_exclude_paths == ("/health",)
 
 
 def test_observability_settings_reject_invalid_header() -> None:
@@ -394,8 +396,14 @@ def test_runtime_control_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> N
     assert settings.token_env_var == "CONTROL_TOKEN"
 
 
+@pytest.mark.parametrize("field", ["log_exclude_paths"])
+def test_a_list_setting_rejects_a_single_value_in_code(field: str) -> None:
+    with pytest.raises(ValidationError, match="valid tuple"):
+        ObservabilitySettings(**{field: 5})
+
+
 @pytest.mark.parametrize("value", ["/health,/ready", '["/health", "/ready"]'])
-@pytest.mark.parametrize("field", ["metrics_exclude_paths"])
+@pytest.mark.parametrize("field", ["metrics_exclude_paths", "log_exclude_paths"])
 def test_list_settings_read_csv_or_json_from_env(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
 ) -> None:

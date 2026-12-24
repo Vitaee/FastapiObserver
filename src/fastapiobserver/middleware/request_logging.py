@@ -30,6 +30,7 @@ from ..security import (
     TrustedProxyPolicy,
     is_body_capturable,
 )
+from ..utils import with_and_without_slash
 from .body_capture import _BodyCapture
 from .context import _RequestContextManager
 from .events import _RequestEventBuilder, _classify_error, _extract_route_template
@@ -161,6 +162,7 @@ class RequestLoggingMiddleware:
             metrics_backend=self.metrics_backend,
             logger=self.logger,
         )
+        self._log_exclude_paths = with_and_without_slash(settings.log_exclude_paths)
         self._reported_statements: dict[tuple[str, ...], None] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -318,11 +320,15 @@ class RequestLoggingMiddleware:
 
         route_template = _extract_route_template(exchange.scope, state)
         failed = level >= logging.ERROR
-        if failed or app_duration_seconds * 1000 >= self.settings.log_slow_request_ms:
+        slow = app_duration_seconds * 1000 >= self.settings.log_slow_request_ms
+        if failed or slow:
             keep_request_logs(failed=failed)
+        excluded = level < logging.WARNING and not slow and (
+            exchange.path in self._log_exclude_paths or route_template in self._log_exclude_paths
+        )
         # Building and redacting the event is the costliest step; skip it when
         # the record would be dropped by the log level or sampling policy anyway.
-        if self.logger.isEnabledFor(level) and (
+        if not excluded and self.logger.isEnabledFor(level) and (
             self.logger.handlers or will_write_request_log(level, state)
         ):
             safe_event = self.event_builder.build(

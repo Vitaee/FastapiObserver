@@ -195,7 +195,12 @@ def install_observability(
                 "log_level": settings.log_level if configure_logging else None,
                 "log_level_on_error": settings.log_level_on_error if configure_logging else None,
                 "log_sample_rate": settings.log_sample_rate if configure_logging else None,
-                "log_slow_request_ms": settings.log_slow_request_ms if configure_logging else None,
+                "log_exclude_paths": settings.log_exclude_paths,
+                "log_slow_request_ms": (
+                    settings.log_slow_request_ms
+                    if configure_logging or settings.log_exclude_paths
+                    else None
+                ),
                 "loop_block_threshold_ms": settings.loop_block_threshold_ms,
                 "slow_query_ms": settings.slow_query_ms,
                 "metrics_path": (

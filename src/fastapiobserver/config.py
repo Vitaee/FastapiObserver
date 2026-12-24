@@ -57,6 +57,10 @@ class ObservabilitySettings(InternalSettingsBase):
     log_slow_request_ms: float = Field(
         default=1000.0, gt=0, validation_alias="OBS_LOG_SLOW_REQUEST_MS"
     )
+    # Paths and route templates whose successful requests get no line, unless slow.
+    log_exclude_paths: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(), validation_alias="OBS_LOG_EXCLUDE_PATHS"
+    )
     log_dir: str | None = Field(default=None, validation_alias="OBS_LOG_DIR")
     log_queue_max_size: int = Field(
         default=10_000, gt=0, validation_alias="OBS_LOG_QUEUE_MAX_SIZE"
@@ -173,7 +177,13 @@ class ObservabilitySettings(InternalSettingsBase):
         parsed = parse_csv(value, optional=True, nullish_values=frozenset())
         return DEFAULT_METRICS_EXCLUDE_PATHS if parsed is None else parsed
 
-    @field_validator("metrics_exclude_paths")
+    @field_validator("log_exclude_paths", mode="before")
+    @classmethod
+    def _parse_list(cls, value: object) -> object:
+        # The rest is left to Pydantic, which rejects what isn't a list.
+        return parse_csv(value) if isinstance(value, str) else value
+
+    @field_validator("metrics_exclude_paths", "log_exclude_paths")
     @classmethod
     def _normalize_exclude_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(normalize_path(path, default="/") for path in value)

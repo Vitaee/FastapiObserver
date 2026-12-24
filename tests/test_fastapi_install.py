@@ -306,6 +306,7 @@ def test_install_logs_the_settings_that_took_effect(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("OBS_PROFILE", "production")
+    monkeypatch.setenv("OBS_LOG_EXCLUDE_PATHS", "/health")
     monkeypatch.setenv(
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "https://user:s3cret@collector.internal:4318/v1/traces?api_key=abc",
@@ -317,6 +318,7 @@ def test_install_logs_the_settings_that_took_effect(
     [record] = [r for r in caplog.records if r.getMessage() == "observability.configured"]
     event = record.event  # type: ignore[attr-defined]
     assert event["profile"] == "production"
+    assert event["log_exclude_paths"] == ("/health",)
     assert event["redaction_mode"] == "drop"  # from the production profile's strict preset
     assert event["metrics_path"] is None
     assert event["otlp_endpoint"] == "https://collector.internal:4318/v1/traces"
