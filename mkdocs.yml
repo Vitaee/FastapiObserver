@@ -86,6 +86,7 @@ nav:
       - 0017 Call start ownership: decisions/0017-record-calls-against-their-start-owner.md
       - 0018 Additive diagnostic metadata: decisions/0018-additive-diagnostic-metadata.md
       - 0019 Stream timing and diagnostic events: decisions/0019-stream-timing-and-diagnostic-events.md
+      - 0020 Complete failed requests outside the stack: decisions/0020-complete-failed-requests-outside-the-stack.md
   - Contributing:
       - Maintenance & Contributing: contributing.md
       - Compatibility Baseline: baseline.md

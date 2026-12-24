@@ -18,6 +18,30 @@ _PROCESS_KEY = secrets.token_bytes(32)  # for policies without a hash_key
 # connection errors repeat in their message. Neither part can hold whitespace,
 # "/", "?", "#" or "@" unencoded, so a match never runs past the URL.
 _URL_CREDENTIALS = re.compile(r"://[^\s/?#@:]*:[^\s/?#@]+@")
+# Errors also repeat the values they failed on, with no field name to match. Each
+# pattern keeps what is around such a value: group 1 before it, group 2 after it.
+# With no end in sight the rest is masked, which also keeps matching linear.
+_ERROR_VALUES = tuple(
+    re.compile(rf"({before}).*?({after}|\Z)", re.DOTALL | re.MULTILINE)
+    for before, after in (
+        # SQLAlchemy: the statement's bound parameters.
+        (r"\[parameters: ", r"\]$"),
+        # PostgreSQL: the key that conflicts, and the row a constraint refused. The
+        # lookahead stops at the next "key (", so repeating it costs nothing extra.
+        (
+            r"\b[Kk]ey \((?:(?!ey \()[^\n]){1,200}?\)=\(",
+            r"\)(?:\.$| already exists| conflicts with| is not present| is still referenced)",
+        ),
+        (r"Failing row contains \(", r"\)\.$"),
+        # MySQL and SQL Server: the duplicate value.
+        (r"Duplicate entry '", r"' for key"),
+        (r"duplicate key value is \(", r"\)\."),
+        # Pydantic's rejected input, as its error prints it and as FastAPI's
+        # response validation error does, one error per line.
+        (r", input_value=", r", input_type="),
+        (r"['\"], 'input': ", r"$"),
+    )
+)
 # What a URL-encoded form is made of: the characters RFC 3986 allows in a query
 # string. Multipart, XML and free text hold whitespace, quotes or angle brackets,
 # so one "=" doesn't make them a form. ";" is left out because parsers differ on
@@ -153,6 +177,14 @@ def redact_body(body: str, policy: SecurityPolicy) -> str:
 def strip_url_credentials(text: str) -> str:
     """*text* with the user and password of every URL in it masked."""
     return _URL_CREDENTIALS.sub("://***:***@", text)
+
+
+def redact_error_text(text: str) -> str:
+    """An exception's message or stack trace without URL credentials or the values
+    that database and validation errors repeat."""
+    for values in _ERROR_VALUES:
+        text = values.sub(r"\1***\2", text)
+    return strip_url_credentials(text)
 
 
 def sanitize_event(data: dict[str, Any], policy: SecurityPolicy) -> dict[str, Any]:
@@ -309,6 +341,7 @@ __all__ = [
     "sanitize_event",
     "sanitize_record",
     "redact_body",
+    "redact_error_text",
     "strip_url_credentials",
     "is_body_capturable",
 ]

@@ -30,13 +30,17 @@ _SAMPLES: dict[type[Any], tuple[str, str]] = {
 }
 
 
-def _iter_routes(routes: Sequence[Any]) -> Iterator[Any]:
+def iter_routes(routes: Sequence[Any]) -> Iterator[Any]:
+    """The routes in *routes*, with those of included routers under their full path."""
     for route in routes:
         effective = getattr(route, "effective_route_contexts", None)
-        if callable(effective):
-            yield from effective()
-        else:
+        if not callable(effective):
             yield route
+            continue
+        for context in effective():
+            # FastAPI leaves the path out of a plain Starlette route's context, and has
+            # it on a copy of the route.
+            yield getattr(context, "starlette_route", None) or context
 
 
 def _sample_paths(path_format: str, convertors: dict[str, Any]) -> tuple[str, str] | None:
@@ -62,7 +66,7 @@ def check_routes(
 ) -> None:
     """Warn about duplicate ``method + path`` pairs and routes shadowed by earlier routes."""
     seen: list[tuple[str, Pattern[str], frozenset[str]]] = []
-    for route in _iter_routes(getattr(app, "routes", ())):
+    for route in iter_routes(getattr(app, "routes", ())):
         path = getattr(route, "path", None)
         path_regex = getattr(route, "path_regex", None)
         raw_methods = getattr(route, "methods", None)
@@ -101,4 +105,4 @@ def check_routes(
         seen.append((path, path_regex, methods))
 
 
-__all__ = ["check_routes"]
+__all__ = ["check_routes", "iter_routes"]

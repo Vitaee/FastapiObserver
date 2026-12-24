@@ -4,6 +4,56 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-24
+
+### Added
+- `OBS_LOG_EXCLUDE_PATHS` (`ObservabilitySettings.log_exclude_paths`): requests to these paths or route templates, such as `/health,/metrics`, write no `request.completed` line. A request that fails or takes `OBS_LOG_SLOW_REQUEST_MS` or longer still writes its line. It also applies with `configure_logging=False`.
+- `OBS_OTEL_METRICS_ENABLED=true` also exports the diagnostic counters, such as N+1 and slow queries, held connections and full pools. `fastapiobserver_db_n_plus_one_total` on `/metrics` is `fastapiobserver.db.n_plus_one` over OTLP, with the same labels. Prometheus turns it back into the first name by default, so the same queries and alerts match.
+- `OBS_METRICS_LATENCY_BUCKETS_SECONDS` (`ObservabilitySettings.metrics_latency_buckets_seconds`): your own buckets for the request latency histogram, on `/metrics` and over OTLP. The default ones end at 10 seconds, and a percentile can't read higher than that.
+- WebSocket metrics, on `/metrics` and over OTLP: `fastapiobserver_websocket_active_sessions{route}`, `fastapiobserver_websocket_sessions_total{route, outcome}` with the outcome `closed`, `rejected` or `failed`, and `fastapiobserver_websocket_messages_total{route, direction}`. The bundled alert rules warn when more than 5% of a route's sessions fail.
+- The thread pool, database pool, log queue, log volume and circuit breaker metrics are also exported over OTLP, and with several workers. In Prometheus multiprocess mode, every worker writes its own every 5 seconds, and `/metrics` adds them up. Before, a single worker's `/metrics` was the only place that had them. The bundled alert rules warn when a database pool has been more than 90% full for 5 minutes, and the bundled dashboard shows pool usage and log volume by route.
+- `log_queue.dropped`: a warning that says how many lines a full log queue dropped. It is written at the first drop, then at most once a minute and when the app stops. Before, only `/metrics` told, and not in Prometheus multiprocess mode.
+- Startup warnings for settings that would silently do nothing. `observability.settings_misspelled` names an `OBS_*` variable that nothing reads and the setting it resembles, such as `OBS_LOG_LEVEL` for `OBS_LOG_LEVL`. `observability.trusted_cidrs_invalid` names the entries of `OBS_TRUSTED_CIDRS` that aren't networks. `observability.otel_logs_not_exported` says that `OBS_OTEL_LOGS_ENABLED=true` exports nothing, because `OBS_OTEL_LOGS_MODE` is still `local_json` or the `[otel]` extra is missing.
+- `observability.profile_unknown`: a startup warning when `OBS_PROFILE` names no known profile. `OBS_PROFILE=prod` used to apply nothing, not even the `strict` redaction preset, without a word.
+
+### Changed
+- `OBS_REDACTED_FIELDS` and `OBS_REDACTED_HEADERS` add names to the built-in or preset list instead of replacing it. Before, `OBS_REDACTED_FIELDS=ssn` left passwords and tokens visible. `SecurityPolicy(redacted_fields=...)` in code still sets the exact list.
+- The default logging pipeline sets the `httpx` and `httpx2` loggers to `WARNING`, unless the application gave them a level. They log the full URL of every call at `INFO`, and its path or query can hold a key. `logging.getLogger("httpx").setLevel(logging.INFO)` brings the lines back.
+- An empty environment variable counts as unset, as the OpenTelemetry specification asks. Before, an empty number, switch or choice such as `OBS_LOG_SAMPLE_RATE=` stopped the app at startup, and an empty `OBS_SERVICE_NAME` hid `OTEL_SERVICE_NAME`. The profile's default applies too, so an empty `OBS_REDACTION_PRESET` no longer turns off the `strict` preset of `OBS_PROFILE=production`. Five lists where empty means an empty list keep that meaning; the configuration guide names them.
+- `request.failed` reports `response_completed: true` once the client got the error response. It was always `false` for an exception raised before the response started.
+- `client_ip` is logged without a port, and as `203.0.113.7` instead of `::ffff:203.0.113.7` when an IPv4 client reaches a server that listens on IPv6.
+- `OTelLogsSettings` and `OTelMetricsSettings` reject an unknown `protocol` in code, as `OTelSettings` does. They used gRPC instead, without a word.
+- In Prometheus multiprocess mode, `/metrics` drops the gauges of workers that no longer run, so Gunicorn's `child_exit` hook is no longer needed for it. The startup warning `metrics.multiprocess.process_stats_unavailable` is gone.
+- Log records that an OpenTelemetry export causes, and those logged inside `suppress_instrumentation()`, are no longer exported over OTLP. They stay in the local JSON logs, or go to stderr when `OBS_OTEL_LOGS_MODE=otlp`.
+
+### Fixed
+- `db.n_plus_one` works with tracing on. SQLCommenter ends each statement with its trace ID, so no two runs of one statement looked the same. The same query run 25 times got no warning, and `db.slow_query` warned about one slow statement on every request instead of once.
+- An exception message or stack trace longer than 32 KiB loses its middle, with `... [N characters cut] ...` in its place. A failed response with 5,000 items wrote a 1.5 MB line; Loki discards lines over 256 KB by default.
+- The app stops when the OpenTelemetry Collector is unreachable. All providers are flushed at the same time, for at most 5 seconds in total, and `otel.provider.flush.timed_out` says when that was not enough. Before, each provider retried every batch it held, and a small app with default timeouts was still running 40 seconds after `SIGTERM`.
+- With OTLP log export on and the log level at `DEBUG`, one request no longer keeps the exporter busy forever. Each export logged `DEBUG` lines of its own, which were exported in turn.
+- The response to an unhandled exception carries the request ID, and the request's log line and metrics describe it: when the app's `Exception` handler, or a middleware added after `install_observability()`, answers with a 503, they say 503 and not 500. The handler's own log lines have the request ID too, and behind a `BaseHTTPMiddleware`, Sentry gets one event for the exception instead of two.
+- A task that outlives its request logs the request ID and user context again. From 2.3.0 on, both were gone once the request ended.
+- An app with an `AUTH_MODE` variable of its own starts. The library read it as a control plane setting, and any value but `token` stopped the app, even with the control plane off.
+- Routes with `include_in_schema=False` in an included router are left out of metrics and traces under their full path. Plain Starlette routes in an included router are labelled by their path instead of `<unmatched>`, and the startup checks for duplicate and shadowed routes see them.
+- Loguru bridge: a line logged with a `message=` or `asctime=` argument, or with a field that the application's log record factory also sets, is written instead of lost. With `enqueue=True`, lines keep the request ID, user context and trace IDs. Records carry the file, line and function of the Loguru call, and levels that only Loguru has, such as `SUCCESS`, keep their name.
+- `OBS_METRICS_EXCLUDE_PATHS` covers routes declared with a trailing slash. The setting drops the slash, so `/health/` could not be left out of metrics and traces.
+- An `OTEL_*` variable with a value the library can't use no longer stops the app. `OTEL_METRIC_EXPORT_INTERVAL=30s`, a malformed pair in `OTEL_RESOURCE_ATTRIBUTES` or the argument of a sampler that the library doesn't have was enough, even with all export off. Such a value counts as unset, as the OpenTelemetry specification asks, and `observability.settings_invalid` names it when it matters. Export intervals under a second are used, and `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` is sent as `http/protobuf` instead of over gRPC.
+- The request ID of a proxy on the same host is accepted with Uvicorn's default flags. Uvicorn puts the client's address in place of the proxy's, so the library took the request for one from an unknown address and made up another ID.
+- Trusted proxies are recognized when the server listens on IPv6, where `10.0.0.5` arrives as `::ffff:10.0.0.5`. Before, their request IDs were dropped and `client_ip` was the proxy's address. They are also recognized in an `X-Forwarded-For` with ports, as Azure Application Gateway sends it, where `client_ip` could be the proxy's address too.
+- Worker processes can share `OBS_LOG_DIR`. Each one used to rotate the file once it was full, so backups were deleted long before their time: with four Uvicorn workers, 1,019 of 4,500 lines were gone before the files had reached their total limit. On Windows, processes still can't share a file.
+- In Prometheus multiprocess mode, a worker no longer crashes at startup when another one is creating its metric files at that moment, and a scrape no longer fails then. With six workers starting at once, 4 of 102 crashed.
+- `/metrics?name[]=…` finds the pool, log queue and circuit breaker metrics. It returned nothing for them.
+- With several apps in one process, `/metrics` lists each database and thread pool once. Every app added another copy.
+- The plugin guide's example log filter works. It looked for the path in the message, which is `request.completed` for every request.
+- OTLP log export uses the names that OpenTelemetry 1.46 gave its logs modules. The former ones warn on import and will be removed, which would have turned the export off.
+- A `NaN` or infinite number in a log line is written as `null`. JSON has neither, so the line could not be parsed.
+
+### Security
+- The library no longer uses `orjson`, and the `[fast-json]` and `[all]` extras no longer install it. Versions up to 3.13.0, the newest one, can write past their buffer when they encode lists ([CVE-2026-111186](https://osv.dev/vulnerability/CVE-2026-111186), [CVE-2026-120506](https://osv.dev/vulnerability/CVE-2026-120506)), and log lines can hold lists that a client sent. Upgrading doesn't uninstall it, so remove it yourself if nothing else needs it. If you had it installed, log lines now hold `datetime` objects with a space instead of a `T`, enum members as `Color.RED` instead of their value, and dataclasses as text; formatting a line takes about 4 µs longer.
+- The query string of a database URL, which can hold a password, as SQL Server's `odbc_connect` does, is no longer in the `engine` label of the pool metrics, the `db.pool_exhausted` warning or the `db_tracing.instrumented` line. Engines whose URLs are otherwise the same now share one series, which adds up their pools. Two engines with the same URL used to give two conflicting series.
+- Database and validation errors no longer put data into the logs. SQLAlchemy's bound parameters, the conflicting key or refused row in PostgreSQL errors, the duplicate value in MySQL and SQL Server errors, and the input that Pydantic or FastAPI's response validation rejected are masked in exception messages, stack traces and the library's OTLP exception attributes.
+- The startup lines about OTLP metric and log export leave out credentials in the endpoint's URL, as the one about traces already did.
+
 ## [2.5.1] - 2026-11-22
 
 ### Added

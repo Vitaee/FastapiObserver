@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 import pytest
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver.middleware import validation as validation_module
@@ -206,7 +207,7 @@ def test_db_connection_held_during_http_warns_and_tracks_conn_held_ms(
 
     def _mock_http(req: httpx.Request) -> httpx.Response:
         if "slow-http" in str(req.url):
-            time.sleep(0.002)
+            time.sleep(0.05)  # far over ten times the query, on a busy machine too
         return httpx.Response(200, json={"ok": True})
 
     http_client = httpx.Client(transport=httpx.MockTransport(_mock_http), timeout=2.0)
@@ -477,6 +478,88 @@ def test_client_closing_a_websocket_is_logged_as_closed(
     assert session.levelno == logging.INFO
     assert session.exc_info is None
     assert session.event["close_code"] == 1000  # type: ignore[attr-defined]
+
+
+def test_websocket_sessions_and_messages_are_counted_by_route() -> None:
+    prometheus_client = pytest.importorskip("prometheus_client")
+    app = FastAPI()
+
+    @app.websocket("/rooms/{room}")
+    async def room(websocket: WebSocket, room: str) -> None:
+        if room == "private":
+            await websocket.close(code=4403)
+            return
+        await websocket.accept()
+        while True:
+            await websocket.send_text(await websocket.receive_text())
+
+    install_observability(app, ObservabilitySettings(), metrics_enabled=True)
+
+    def counted(name: str, route: str = "/rooms/{room}", **labels: str) -> float | None:
+        return prometheus_client.REGISTRY.get_sample_value(
+            f"fastapiobserver_websocket_{name}", {"route": route, **labels}
+        )
+
+    client = TestClient(app)
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/rooms/private"):
+            pass
+    # Never accepted, so its end doesn't lower the gauge either.
+    assert not counted("active_sessions") and not counted("active_sessions", "<unmatched>")
+
+    first, second = client.websocket_connect("/rooms/1"), client.websocket_connect("/rooms/2")
+    with pytest.raises(WebSocketDisconnect), first:
+        with pytest.raises(WebSocketDisconnect), second:
+            for session in (first, second, second):
+                session.send_text("hello")
+                session.receive_text()
+            assert counted("active_sessions") == 2
+        assert counted("active_sessions") == 1
+    with pytest.raises(KeyError), client.websocket_connect("/rooms/3") as session:
+        session.send_bytes(b"not text")  # receive_text() fails on it
+        session.receive_text()
+
+    assert counted("active_sessions") == 0
+    assert counted("sessions_total", outcome="rejected") == 1
+    assert counted("sessions_total", outcome="closed") == 2
+    assert counted("sessions_total", outcome="failed") == 1
+    assert counted("messages_total", direction="received") == 4
+    assert counted("messages_total", direction="sent") == 3
+
+
+def test_a_websocket_accepted_by_a_middleware_is_still_logged_with_its_route(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class AcceptFirst:
+        """As a middleware does that reads a token from the first message."""
+
+        def __init__(self, app: ASGIApp) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            async def send_without_accept(message: Message) -> None:
+                if message["type"] != "websocket.accept":
+                    await send(message)
+
+            await send({"type": "websocket.accept"})
+            await self.app(scope, receive, send_without_accept)
+
+    app = FastAPI()
+
+    @app.websocket("/chat")
+    async def chat(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    app.add_middleware(AcceptFirst)
+    install_observability(app, ObservabilitySettings(), metrics_enabled=False)
+
+    with caplog.at_level(logging.INFO, logger="fastapiobserver.middleware"):
+        with TestClient(app).websocket_connect("/chat"):
+            pass
+
+    [record] = [r for r in caplog.records if r.message.startswith("websocket.")]
+    assert record.event["http.route"] == "/chat"  # type: ignore[attr-defined]
 
 
 def test_websocket_queries_spread_over_messages_are_not_n_plus_one(

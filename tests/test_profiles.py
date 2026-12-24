@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import typing
 
@@ -62,3 +63,25 @@ def test_production_profile_enforces_strict(monkeypatch: pytest.MonkeyPatch) -> 
         "OBS_REDACTION_PRESET",
     ):
         assert key not in os.environ
+
+
+def test_a_profile_replaces_an_empty_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed = _installed(monkeypatch, OBS_PROFILE="production", OBS_REDACTION_PRESET="")
+
+    assert installed["security_policy"].redaction_mode == "drop"  # the strict preset
+    assert os.environ["OBS_REDACTION_PRESET"] == ""
+
+
+def test_an_unknown_profile_is_reported_and_applies_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO):
+        installed = _installed(monkeypatch, OBS_PROFILE="prod")
+
+    assert installed["security_policy"].redaction_mode == "mask"  # not the strict preset
+    events = {record.message: record.event for record in caplog.records}
+    assert events["observability.profile_unknown"]["profile"] == "prod"
+    assert events["observability.profile_unknown"]["known_profiles"] == [
+        "development", "production",
+    ]
+    assert events["observability.configured"]["profile"] is None

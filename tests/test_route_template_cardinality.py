@@ -82,13 +82,19 @@ def test_route_template_comes_only_from_a_matched_route(scope: dict, template: s
 def test_plain_starlette_route_is_labelled_by_its_path() -> None:
     from starlette.responses import PlainTextResponse
 
+    router = APIRouter()
+    router.add_route("/nested/{name}", lambda request: PlainTextResponse("ok"))
     app = FastAPI()
     app.add_route("/plain/{name}", lambda request: PlainTextResponse("ok"))
+    app.include_router(router, prefix="/v1")
     install_observability(app, ObservabilitySettings(metrics_enabled=True))
     client = TestClient(app)
-    assert client.get("/plain/abc").status_code == 200
+    for path in ("/plain/abc", "/v1/nested/abc"):
+        assert client.get(path).status_code == 200
 
-    assert 'path="/plain/{name}"' in client.get("/metrics").text
+    metrics = client.get("/metrics").text
+    assert 'path="/plain/{name}"' in metrics
+    assert 'path="/v1/nested/{name}"' in metrics
 
 
 def test_scanner_404s_share_one_metrics_label() -> None:

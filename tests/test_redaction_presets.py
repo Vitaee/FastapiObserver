@@ -60,15 +60,22 @@ def test_gdpr_preset_hashes_pii_fields() -> None:
     assert sanitized["method"] == "GET"
 
 
-def test_preset_can_be_overridden_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_env_overrides_a_preset_and_adds_to_its_redacted_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("OBS_REDACTION_PRESET", "gdpr")
     monkeypatch.setenv("OBS_REDACTION_MODE", "mask")
-    monkeypatch.setenv("OBS_REDACTED_FIELDS", "password")
+    monkeypatch.setenv("OBS_REDACTED_FIELDS", "internal_note,password")
+    monkeypatch.setenv("OBS_REDACTED_HEADERS", "x-internal")
+    preset = SecurityPolicy.from_preset("gdpr")
 
     policy = SecurityPolicy.from_env()
 
     assert policy.redaction_mode == "mask"
-    assert policy.redacted_fields == ("password",)
+    assert policy.redacted_fields == (*preset.redacted_fields, "internal_note")
+    assert policy.redacted_headers == (*preset.redacted_headers, "x-internal")
+    in_code = SecurityPolicy(redacted_fields=("internal_note",))
+    assert in_code.redacted_fields == ("internal_note",)  # the exact list
 
 
 def test_hash_mode_is_keyed_so_values_cannot_be_recovered_by_guessing(

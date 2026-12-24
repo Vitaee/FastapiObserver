@@ -15,7 +15,7 @@ import threading
 import time
 import traceback
 
-from .diagnostics import report_diagnostic
+from .library_metrics import report_metric
 
 _LOGGER = logging.getLogger("fastapiobserver.event_loop")
 # Innermost frames only; the outer ones are the server and the middleware.
@@ -81,7 +81,7 @@ class EventLoopWatchdog:
         now = time.perf_counter()
         self._reported_start = now - blocked_seconds
         _last_block_window = (self._reported_start, now)
-        report_diagnostic("event_loop.blocked")
+        report_metric("event_loop.blocked")
         frame = sys._current_frames().get(self._loop_thread_id)
         stack = "".join(traceback.format_stack(frame, limit=_STACK_LIMIT)) if frame else None
         _LOGGER.warning(

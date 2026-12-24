@@ -8,8 +8,12 @@ from __future__ import annotations
 import gzip
 import logging
 import os
+import re
+import sys
 import threading
-from typing import Any, Callable, Iterator
+from contextlib import contextmanager, suppress
+from glob import glob
+from typing import Any, Callable, Iterable, Iterator
 
 from fastapi import FastAPI
 from starlette.requests import Request
@@ -17,78 +21,24 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from ..config import MetricsFormat
-from ..diagnostics import _listeners as _diagnostic_listeners
+from ..library_metrics import LIBRARY_METRICS, Metric, add_listener
+from ..logging.volume import start_counting
+from ..polled_metrics import POLLED_METRICS, read_polled_metrics
 from ..utils import normalize_path
 
 _LOGGER = logging.getLogger("fastapiobserver.metrics")
 _HTTP_LABELS = ("service", "environment", "method", "path", "status_code")
+_DEFAULT_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.3, 0.5, 1, 3, 5, 10)
 # Accept header pinned for the non-negotiating formats; prometheus_client picks the encoder.
 _FORCED_ACCEPT = {
     "openmetrics": "application/openmetrics-text",
     "prometheus": "text/plain",
 }
-# Diagnostic: its counter, help text and label(s). Real counters rather than the
-# collectors below, so they add up across workers in multiprocess mode.
-_DIAGNOSTIC_COUNTERS: dict[str, tuple[str, str, str | tuple[str, ...] | None]] = {
-    "db.n_plus_one": (
-        "fastapiobserver_db_n_plus_one_total",
-        "Requests in which one SQL statement ran 10 or more times, by route.",
-        "route",
-    ),
-    "db.slow_query": (
-        "fastapiobserver_db_slow_query_total",
-        "Requests in which one SQL statement reached the slow-query threshold, by route.",
-        "route",
-    ),
-    "http.n_plus_one": (
-        "fastapiobserver_http_n_plus_one_total",
-        "Requests in which one outbound HTTP target was called 10 or more times, by route.",
-        "route",
-    ),
-    "http.validation_error": (
-        "fastapiobserver_http_validation_errors_total",
-        "Request validation errors (HTTP 422), by route and field.",
-        ("route", "field"),
-    ),
-    "db.connection_held_during_http": (
-        "fastapiobserver_db_connection_held_during_http_total",
-        "Requests that made an outbound HTTP call while holding a SQLAlchemy connection, by route.",
-        "route",
-    ),
-    "db.connection_held_idle": (
-        "fastapiobserver_db_connection_held_idle_total",
-        "Requests that held a SQLAlchemy connection 100 ms or longer beyond their queries' time, "
-        "by route.",
-        "route",
-    ),
-    "db.pool_exhausted": (
-        "fastapiobserver_db_pool_exhausted_total",
-        "Requests that started while a SQLAlchemy pool had no free connection.",
-        "engine",
-    ),
-    "threadpool.saturated": (
-        "fastapiobserver_threadpool_saturated_total",
-        "Requests that started while every thread was busy and calls were waiting.",
-        None,
-    ),
-    "gc.pause": (
-        "fastapiobserver_gc_pause_total",
-        "Requests that garbage collection paused for 100 ms or longer in total.",
-        None,
-    ),
-    "event_loop.blocked": (
-        "fastapiobserver_event_loop_blocked_total",
-        "Times the event loop was blocked for longer than the threshold.",
-        None,
-    ),
-}
-_SINK_COUNTERS = {
-    "failures_total": "Total sink handler failures observed by circuit breakers.",
-    "skipped_total": "Total records skipped while sink circuit breaker was open.",
-    "opens_total": "Total transitions into open state for sink circuit breakers.",
-    "half_open_total": "Total transitions into half-open state for sink circuit breakers.",
-    "closes_total": "Total transitions back to closed state for sink circuit breakers.",
-}
+# The files that prometheus_client writes for the gauges of a live process, by its ID.
+_LIVE_GAUGES_FILE = re.compile(r"gauge_live\w*_(\d+)\.db")
+# In multiprocess mode, how old a worker's polled metrics can be. Prometheus rarely
+# scrapes more often than this.
+_COPY_INTERVAL_SECONDS = 5.0
 
 
 def _import_prometheus_client() -> Any:
@@ -115,13 +65,47 @@ def _validate_multiprocess_dir() -> None:
 
 
 def mark_prometheus_process_dead(pid: int) -> None:
-    """Clean up a dead worker's files in multiprocess mode (gunicorn ``child_exit``)."""
+    """Drop a dead worker's gauges in multiprocess mode.
+
+    ``/metrics`` does that by itself, except on Windows.
+    """
     if not _multiprocess_dir():
         return
     _import_prometheus_client()
     from prometheus_client import multiprocess
 
-    multiprocess.mark_process_dead(pid)
+    with suppress(FileNotFoundError):  # a scrape was faster
+        multiprocess.mark_process_dead(pid)
+
+
+def _forget_dead_workers() -> None:
+    """Drop the gauges of workers that no longer run, or every sum would include them.
+
+    Gunicorn's ``child_exit`` hook can do that. Uvicorn's ``--workers`` has no hook.
+    """
+    files = glob(os.path.join(_multiprocess_dir(), "gauge_live*.db"))
+    matches = (_LIVE_GAUGES_FILE.fullmatch(os.path.basename(file)) for file in files)
+    pids = {int(match[1]) for match in matches if match}
+    # prometheus_client can name the files after something else, such as a worker's
+    # number. This process has a file too, so its own ID shows what the numbers are.
+    if os.getpid() not in pids:
+        return
+    for pid in pids:
+        if not _is_running(pid):
+            with suppress(OSError):  # not allowed to; a scrape must work regardless
+                mark_prometheus_process_dead(pid)
+
+
+def _is_running(pid: int) -> bool:
+    if sys.platform == "win32":
+        return True  # can't tell: os.kill() would send it Ctrl+C
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # it runs, as another user
+    return True
 
 
 def _get_trace_exemplar() -> dict[str, str] | None:
@@ -138,164 +122,121 @@ def _get_trace_exemplar() -> dict[str, str] | None:
     return None
 
 
-class _LogQueueMetricsCollector:
-    """Exposes log-queue, log volume and sink circuit-breaker stats at scrape time."""
+def _exported_name(name: str) -> str:
+    # prometheus_client adds _total to the counters.
+    return f"fastapiobserver_{name.replace('.', '_')}"
 
-    def collect(self) -> Iterator[Any]:
+
+def _create_library_metric(name: str, metric: Metric) -> Any:
+    prometheus_client = _import_prometheus_client()
+    if metric.is_gauge:
+        return prometheus_client.Gauge(
+            _exported_name(name), metric.description, metric.labels, multiprocess_mode="livesum"
+        )
+    return prometheus_client.Counter(_exported_name(name), metric.description, metric.labels)
+
+
+class _PolledMetricsCollector:
+    """Reads the polled metrics at each scrape."""
+
+    def describe(self) -> list[Any]:
+        return [self._empty_family(name) for name in POLLED_METRICS]
+
+    def collect(self) -> Iterable[Any]:
+        families: dict[str, Any] = {}
+        for name, labels, value in read_polled_metrics():
+            if name not in families:
+                families[name] = self._empty_family(name)
+            # States that aren't the current one have never been on /metrics, and an
+            # alert on the series alone, without a comparison, would fire for them.
+            if value or not name.endswith("_info"):
+                families[name].add_metric(labels, value)
+        return families.values()
+
+    @staticmethod
+    def _empty_family(name: str) -> Any:
         from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
-        from ..logging import (
-            get_log_bytes_by_route,
-            get_log_queue_stats,
-            get_sink_circuit_breaker_stats,
-        )
-
-        queue = get_log_queue_stats()
-        yield GaugeMetricFamily(
-            "fastapiobserver_log_queue_size",
-            "Current number of log records waiting in the core queue.",
-            value=float(queue["queue_size"]),
-        )
-        yield GaugeMetricFamily(
-            "fastapiobserver_log_queue_capacity",
-            "Configured capacity of the core logging queue.",
-            value=float(queue["queue_capacity"]),
-        )
-        policy = GaugeMetricFamily(
-            "fastapiobserver_log_queue_overflow_policy_info",
-            "Current overflow policy for the core logging queue.",
-            labels=["policy"],
-        )
-        policy.add_metric([str(queue["overflow_policy"])], 1.0)
-        yield policy
-        yield CounterMetricFamily(
-            "fastapiobserver_log_queue_enqueued_total",
-            "Total log records accepted into the core queue.",
-            value=float(queue["enqueued_total"]),
-        )
-        dropped = CounterMetricFamily(
-            "fastapiobserver_log_queue_dropped_total",
-            "Total log records dropped due to queue pressure.",
-            labels=["reason"],
-        )
-        dropped.add_metric(["drop_oldest"], float(queue["dropped_oldest_total"]))
-        dropped.add_metric(["drop_newest"], float(queue["dropped_newest_total"]))
-        yield dropped
-        yield CounterMetricFamily(
-            "fastapiobserver_log_queue_blocked_total",
-            "Total times producers entered blocking mode while queue was full.",
-            value=float(queue["blocked_total"]),
-        )
-        yield CounterMetricFamily(
-            "fastapiobserver_log_queue_block_timeouts_total",
-            "Total blocking enqueue attempts that timed out and dropped the newest record.",
-            value=float(queue["block_timeout_total"]),
-        )
-
-        log_bytes = CounterMetricFamily(
-            "fastapiobserver_log_bytes_total",
-            "Bytes of JSON log lines written, by the route of the request that wrote them.",
-            labels=["route"],
-        )
-        for route, size in sorted(get_log_bytes_by_route().items()):
-            log_bytes.add_metric([route], float(size))
-        yield log_bytes
-
-        sinks = sorted(get_sink_circuit_breaker_stats().items())
-        if not sinks:
-            return
-        state = GaugeMetricFamily(
-            "fastapiobserver_sink_circuit_breaker_state_info",
-            "Current sink circuit-breaker state.",
-            labels=["sink", "state"],
-        )
-        for sink_name, sink in sinks:
-            state.add_metric([sink_name, str(sink["state"])], 1.0)
-        yield state
-        for key, documentation in _SINK_COUNTERS.items():
-            counter = CounterMetricFamily(
-                f"fastapiobserver_sink_circuit_breaker_{key}", documentation, labels=["sink"]
-            )
-            for sink_name, sink in sinks:
-                counter.add_metric([sink_name], float(sink[key]))
-            yield counter
+        metric = POLLED_METRICS[name]
+        family = GaugeMetricFamily if metric.is_gauge else CounterMetricFamily
+        return family(_exported_name(name), metric.description, labels=metric.labels)
 
 
-class _PoolMetricsCollector:
-    """Exposes thread pool and SQLAlchemy connection pool usage at scrape time."""
+class _AllWorkersCollector:
+    """In multiprocess mode, adds up what every worker wrote."""
 
-    def collect(self) -> Iterator[Any]:
-        from prometheus_client.core import GaugeMetricFamily
+    def collect(self) -> Any:
+        from prometheus_client.multiprocess import MultiProcessCollector
 
-        from ..pools import db_pool_usage, thread_pool_usage
-
-        threads = thread_pool_usage()
-        if threads is not None:
-            busy, limit, waiting = threads
-            yield GaugeMetricFamily(
-                "fastapiobserver_threadpool_busy",
-                "Threads running sync endpoints and dependencies.",
-                value=busy,
-            )
-            yield GaugeMetricFamily(
-                "fastapiobserver_threadpool_limit",
-                "Threads AnyIO's default pool may run at once.",
-                value=limit,
-            )
-            yield GaugeMetricFamily(
-                "fastapiobserver_threadpool_waiting",
-                "Calls waiting for a thread.",
-                value=waiting,
-            )
-
-        db_pools = db_pool_usage()
-        if not db_pools:
-            return
-        checked_out = GaugeMetricFamily(
-            "fastapiobserver_db_pool_checked_out",
-            "Connections checked out of each SQLAlchemy pool.",
-            labels=["engine"],
-        )
-        limits = GaugeMetricFamily(
-            "fastapiobserver_db_pool_limit",
-            "Connections each SQLAlchemy pool may hand out: pool_size plus max_overflow.",
-            labels=["engine"],
-        )
-        for label, out, limit in db_pools:
-            checked_out.add_metric([label], out)
-            limits.add_metric([label], limit)
-        yield checked_out
-        yield limits
+        _forget_dead_workers()
+        files = glob(os.path.join(_multiprocess_dir(), "*.db"))
+        return MultiProcessCollector.merge([file for file in files if _has_content(file)])
 
 
-def _register_collectors() -> None:
-    # Per-worker stats would be meaningless once aggregated across processes.
-    if _multiprocess_dir():
-        _LOGGER.warning(
-            "metrics.multiprocess.process_stats_unavailable",
-            extra={
-                "event": {
-                    "message": (
-                        "In multiprocess mode /metrics has request metrics and "
-                        "diagnostic counters only: the "
-                        "log queue, log volume, sink, thread pool and database pool "
-                        "metrics describe one worker, so they aren't exported. The "
-                        "threadpool.saturated and db.pool_exhausted warnings still "
-                        "appear in each worker's logs."
-                    ),
-                },
-                "_skip_enrichers": True,
-            },
-        )
-        return
-    from ..logging.volume import start_counting
+def _has_content(file: str) -> bool:
+    """False for a moment while a worker creates the file; reading it then raises."""
+    try:
+        return os.path.getsize(file) > 0
+    except FileNotFoundError:  # another worker's scrape has just deleted it
+        return False
 
-    start_counting()
-    for collector in (_LogQueueMetricsCollector(), _PoolMetricsCollector()):
+
+class _PolledMetricsCopier:
+    """In multiprocess mode, copies the polled metrics to this worker's files.
+
+    A scrape reaches one worker, and ``prometheus_client`` adds up what all of them wrote.
+    """
+
+    def __init__(self) -> None:
+        self._metrics = {
+            name: _create_library_metric(name, metric) for name, metric in POLLED_METRICS.items()
+        }
+        self._counted: dict[tuple[str, tuple[str, ...]], float] = {}
+        self._lock = threading.Lock()  # two apps in one process copy the same values
+
+    def copy(self) -> None:
         try:
-            _import_prometheus_client().REGISTRY.register(collector)
-        except ValueError:
-            pass  # Already registered by an earlier backend build in this process.
+            with self._lock:
+                for name, labels, value in read_polled_metrics():
+                    self._copy_value(name, labels, value)
+        except Exception:
+            # The app must run without its metrics, and the next copy may work again.
+            _LOGGER.exception("metrics.copy.failed", extra={"_skip_enrichers": True})
+
+    def _copy_value(self, name: str, labels: tuple[str, ...], value: float) -> None:
+        metric = self._metrics[name].labels(*labels) if labels else self._metrics[name]
+        if POLLED_METRICS[name].is_gauge:
+            metric.set(value)
+            return
+        counted = self._counted.get((name, labels), 0)
+        # A lower value started again from zero, as it does when logging is set up again.
+        metric.inc(value - counted if value >= counted else value)
+        self._counted[name, labels] = value
+
+
+@contextmanager
+def copying_polled_metrics() -> Iterator[None]:
+    """Keep this worker's polled metrics up to date for the others in multiprocess mode.
+
+    For the app's lifespan, since a thread from before a fork wouldn't run in the worker.
+    """
+    copier = PrometheusMetricsBackend._POLLED_METRICS_COPIER
+    if copier is None:
+        yield
+        return
+    stopped = threading.Event()
+
+    def keep_copying() -> None:
+        while not stopped.wait(_COPY_INTERVAL_SECONDS):
+            copier.copy()
+
+    copier.copy()
+    threading.Thread(target=keep_copying, name="fastapiobserver-metrics", daemon=True).start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        copier.copy()  # what was counted since, down to the last log line
 
 
 class PrometheusMetricsBackend:
@@ -310,7 +251,8 @@ class PrometheusMetricsBackend:
     _LOCK = threading.Lock()
     _REQUEST_COUNT: Any = None
     _REQUEST_LATENCY: Any = None
-    _DIAGNOSTICS: dict[str, tuple[Any, bool]] = {}  # diagnostic: (counter, has a label)
+    _LIBRARY_METRICS: dict[str, Any] = {}
+    _POLLED_METRICS_COPIER: _PolledMetricsCopier | None = None  # in multiprocess mode only
 
     def __init__(
         self,
@@ -318,6 +260,7 @@ class PrometheusMetricsBackend:
         service: str,
         environment: str,
         exemplars_enabled: bool = False,
+        latency_buckets_seconds: tuple[float, ...] = (),
     ) -> None:
         self.service = service
         self.environment = environment
@@ -351,31 +294,21 @@ class PrometheusMetricsBackend:
                     "http_request_duration_seconds",
                     "HTTP request latency",
                     _HTTP_LABELS,
-                    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.3, 0.5, 1, 3, 5, 10),
+                    buckets=latency_buckets_seconds or _DEFAULT_LATENCY_BUCKETS,
                 )
-                for name, (metric, documentation, label) in _DIAGNOSTIC_COUNTERS.items():
-                    label_names = (
-                        list(label)
-                        if isinstance(label, tuple)
-                        else ([label] if label else [])
-                    )
-                    counter = prometheus_client.Counter(
-                        metric, documentation, label_names
-                    )
-                    cls._DIAGNOSTICS[name] = (counter, bool(label_names))
-                _diagnostic_listeners.append(cls._count_diagnostic)
+                for name, metric in LIBRARY_METRICS.items():
+                    cls._LIBRARY_METRICS[name] = _create_library_metric(name, metric)
+                add_listener(cls._add_to_library_metric)
+                if _multiprocess_dir():
+                    cls._POLLED_METRICS_COPIER = _PolledMetricsCopier()
+                else:
+                    prometheus_client.REGISTRY.register(_PolledMetricsCollector())
+                start_counting()
 
     @classmethod
-    def _count_diagnostic(
-        cls, name: str, label: str | tuple[str, ...], count: int
-    ) -> None:
-        counter, labelled = cls._DIAGNOSTICS.get(name, (None, False))
-        if counter is not None:
-            if labelled:
-                labels = label if isinstance(label, tuple) else (label,)
-                counter.labels(*labels).inc(count)
-            else:
-                counter.inc(count)
+    def _add_to_library_metric(cls, name: str, labels: tuple[str, ...], count: int) -> None:
+        metric = cls._LIBRARY_METRICS[name]
+        (metric.labels(*labels) if labels else metric).inc(count)
 
     def observe(
         self,
@@ -404,19 +337,30 @@ def _build_prometheus_metrics_backend(
     service: str,
     environment: str,
     exemplars_enabled: bool,
+    latency_buckets_seconds: tuple[float, ...] = (),
 ) -> PrometheusMetricsBackend:
     _validate_multiprocess_dir()
-    backend = PrometheusMetricsBackend(
+    return PrometheusMetricsBackend(
         service=service,
         environment=environment,
         exemplars_enabled=exemplars_enabled,
+        latency_buckets_seconds=latency_buckets_seconds,
     )
-    _register_collectors()
-    return backend
 
 
-def _metrics_endpoint(registry: Any, accept: str | None) -> Callable[[Request], Response]:
-    """Serve *registry* the way ``prometheus_client``'s own apps do.
+def _registry_to_scrape(by_name: bool) -> Any:
+    """This process's metrics or, in multiprocess mode, those of every worker."""
+    prometheus_client = _import_prometheus_client()
+    if not _multiprocess_dir():
+        return prometheus_client.REGISTRY
+    # It learns the names from a second read of all files, so only when they matter.
+    registry = prometheus_client.CollectorRegistry(auto_describe=by_name)
+    registry.register(_AllWorkersCollector())
+    return registry
+
+
+def _metrics_endpoint(accept: str | None) -> Callable[[Request], Response]:
+    """Serve the metrics the way ``prometheus_client``'s own apps do.
 
     A plain function, so Starlette runs it in its thread pool: rendering takes
     tens to hundreds of milliseconds on large apps and must not block the event
@@ -428,6 +372,7 @@ def _metrics_endpoint(registry: Any, accept: str | None) -> Callable[[Request], 
     def metrics(request: Request) -> Response:
         encoder, content_type = choose_encoder(accept or request.headers.get("accept", ""))
         names = request.query_params.getlist("name[]")
+        registry = _registry_to_scrape(by_name=bool(names))
         body = encoder(registry.restricted_registry(names) if names else registry)
         headers = {"Content-Type": content_type}
         if gzip_accepted(request.headers.get("accept-encoding", "")):
@@ -454,12 +399,5 @@ def mount_metrics_endpoint(
     path = normalize_path(path, default="/metrics")
     if any(getattr(route, "path", None) == path for route in app.routes):
         return
-    prometheus_client = _import_prometheus_client()
-    registry = prometheus_client.REGISTRY
-    if _multiprocess_dir():
-        from prometheus_client import multiprocess
-
-        registry = prometheus_client.CollectorRegistry(auto_describe=True)
-        multiprocess.MultiProcessCollector(registry)
-    endpoint = _metrics_endpoint(registry, _FORCED_ACCEPT.get(metrics_format))
+    endpoint = _metrics_endpoint(_FORCED_ACCEPT.get(metrics_format))
     app.routes.insert(0, Route(path, endpoint=endpoint, methods=["GET"]))

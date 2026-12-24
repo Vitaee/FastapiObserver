@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import os
+import re
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
+
+from tests.helpers import run_python
 
 
 def test_metrics_registry_contract() -> None:
@@ -33,6 +40,66 @@ def test_metrics_registry_contract() -> None:
         for name in list(get_registered_metrics_backends().keys()):
             if name not in original_backends:
                 unregister_metrics_backend(name)
+
+
+def test_latency_buckets_from_the_environment_reach_the_histogram() -> None:
+    pytest.importorskip("prometheus_client")
+    script = """
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from fastapiobserver import install_observability
+
+app = FastAPI()
+app.get("/orders")(lambda: [])
+install_observability(app)
+client = TestClient(app)
+client.get("/orders")
+print(client.get("/metrics").text)
+"""
+    result = run_python(
+        script, OBS_METRICS_ENABLED="true", OBS_METRICS_LATENCY_BUCKETS_SECONDS="30,0.5"
+    )
+
+    bucket = r'^http_request_duration_seconds_bucket\{.*le="([^"]+)"'
+    assert re.findall(bucket, result.stdout, re.M) == ["0.5", "30.0", "+Inf"], result.stderr
+
+
+def test_a_custom_backend_gets_the_latency_buckets_only_when_they_are_set() -> None:
+    from fastapiobserver.metrics import (
+        build_metrics_backend,
+        register_metrics_backend,
+        unregister_metrics_backend,
+    )
+
+    received: list[dict[str, object]] = []
+    register_metrics_backend("recording", lambda **options: received.append(options))  # type: ignore[arg-type,return-value]
+    try:
+        build_metrics_backend(True, backend="recording")
+        build_metrics_backend(True, backend="recording", latency_buckets_seconds=(0.5, 30.0))
+    finally:
+        unregister_metrics_backend("recording")
+
+    unset, given = received
+    assert "latency_buckets_seconds" not in unset
+    assert given == {**unset, "latency_buckets_seconds": (0.5, 30.0)}
+
+
+def test_a_listener_that_fails_stops_neither_the_request_nor_the_other_listeners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapiobserver import library_metrics
+
+    def broken(*_args: object) -> None:
+        raise RuntimeError("metrics are down")
+
+    counted: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        library_metrics, "_listeners", [broken, lambda *args: counted.append(args)]
+    )
+
+    library_metrics.report_metric("gc.pause")
+
+    assert counted == [("gc.pause", (), 1)]
 
 
 def test_metrics_collapse_dynamic_segments_contract() -> None:
@@ -66,17 +133,28 @@ def test_exemplar_only_for_sampled_traces(sampled: bool, has_exemplar: bool) -> 
         assert (_get_trace_exemplar() is not None) is has_exemplar
 
 
-def test_multiprocess_mode_warns_that_process_stats_are_not_exported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_workers_can_start_and_be_scraped_while_another_creates_its_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("prometheus_client")
-    from fastapiobserver.metrics.prometheus import _register_collectors
+    from prometheus_client.mmap_dict import MmapedDict, mmap_key
+
+    from fastapiobserver.metrics import mount_metrics_endpoint, prometheus
 
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
-    with caplog.at_level("WARNING", logger="fastapiobserver.metrics"):
-        _register_collectors()
+    values = MmapedDict(str(tmp_path / "counter_1234.db"))
+    values.write_value(mmap_key("jobs", "jobs_total", (), (), "Jobs"), 7, 0)
+    values.close()
+    # What prometheus_client has made of a file until it sets its size. Reading it raises.
+    (tmp_path / "counter_4321.db").touch()
 
-    assert "metrics.multiprocess.process_stats_unavailable" in caplog.messages
+    app = FastAPI()
+    mount_metrics_endpoint(app)
+    client = TestClient(app)
+    assert "\njobs_total 7.0\n" in client.get("/metrics").text
+    assert "\njobs_total 7.0\n" in client.get("/metrics", params={"name[]": "jobs_total"}).text
+
+    assert not prometheus._has_content(str(tmp_path / "deleted.db"))
 
 
 def test_prometheus_multiprocess_validation_contract(
@@ -123,3 +201,43 @@ def test_mark_prometheus_process_dead_removes_live_gauge_files(
 
     assert not dead_gauge.exists()
     assert other_worker.exists()
+
+    # A scrape can delete the file first. Gunicorn stops if its child_exit hook raises.
+    monkeypatch.setattr("prometheus_client.multiprocess.os.remove", _raise(FileNotFoundError))
+    mark_prometheus_process_dead(9999)
+
+
+def _raise(error: type[Exception]) -> Callable[..., None]:
+    def fail(*_args: object) -> None:
+        raise error
+
+    return fail
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="can't tell there if a worker still runs")
+def test_a_scrape_forgets_dead_workers_only_if_files_are_named_after_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapiobserver.metrics.prometheus import _forget_dead_workers
+
+    def files() -> set[str]:
+        return {path.name for path in tmp_path.iterdir()}
+
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    dead = "gauge_livesum_999999999.db"  # higher than any process ID
+    kept = {"counter_999999999.db", "gauge_livesum_1.db"}  # process 1 runs, as root
+    for name in {dead} | kept:
+        (tmp_path / name).touch()
+
+    _forget_dead_workers()  # it could be the number of a worker that runs
+    assert files() == {dead} | kept
+
+    kept.add(own_file := f"gauge_livesum_{os.getpid()}.db")
+    (tmp_path / own_file).touch()
+    with monkeypatch.context() as patched:
+        patched.setattr("prometheus_client.multiprocess.os.remove", _raise(PermissionError))
+        _forget_dead_workers()  # a scrape works even so
+    assert files() == {dead} | kept
+
+    _forget_dead_workers()
+    assert files() == kept

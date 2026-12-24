@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.metadata
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,48 @@ def test_real_sql_spans_and_query_totals_share_the_server_trace(asynchronous, sp
                 asyncio.run(engine.dispose())
             else:
                 engine.dispose()
+
+
+def test_repeated_and_slow_statements_are_recognized_under_their_trace_comments(span_exporter):
+    pytest.importorskip("opentelemetry.instrumentation.sqlalchemy")
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.pool import NullPool
+
+    uninstrument_sqlalchemy()
+    engine = create_engine("sqlite://", poolclass=NullPool)
+    app = FastAPI()
+
+    @app.get("/orders")
+    def list_orders():
+        with engine.connect() as connection:
+            for number in range(10):
+                connection.execute(text("SELECT :number"), {"number": number})
+        return {}
+
+    settings = ObservabilitySettings(slow_query_ms=0.0001)  # every statement is slow
+    install_observability(
+        app, settings, db_engine=engine, otel_settings=OTelSettings(enabled=True),
+        metrics_enabled=False,
+    )
+    executed = []  # as the driver gets them: attached after OpenTelemetry's listener
+    event.listen(engine, "before_cursor_execute", lambda *args: executed.append(args[2]))
+    collector = capture_logs(settings)
+    try:
+        client = TestClient(app)
+        for _ in range(3):
+            client.get("/orders")
+        shutdown_logging()
+    finally:
+        uninstrument_sqlalchemy()
+        engine.dispose()
+
+    assert len(set(executed)) == 30  # each carries its own traceparent
+    warnings = [p["event"] for p in collector.payloads if p["level"] == "WARNING"]
+    fingerprint = sha256(b"SELECT ?").hexdigest()
+    assert {w["statement_fingerprint"] for w in warnings} == {fingerprint}
+    assert [p["message"] for p in collector.payloads if p["level"] == "WARNING"] == [
+        "db.n_plus_one", "db.slow_query",
+    ]
 
 
 def test_installed_distribution_includes_types_when_running_from_wheel():

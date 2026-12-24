@@ -95,6 +95,10 @@ persistent volumes. Grafana allows anonymous access, and the Collector sends to
 Tempo and Loki over plain HTTP. Build your own image, add storage and turn on
 authentication and TLS before running this outside a demo.
 
+Every probe and scrape writes a request line. Set
+[`OBS_LOG_EXCLUDE_PATHS=/health,/metrics`](logging.md#leaving-out-health-checks) to
+keep only those that fail or are slow.
+
 ## Cleanup
 
 ```bash

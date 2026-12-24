@@ -1,6 +1,6 @@
 # 0008: One state object per request
 
-**Status:** accepted · **Reviewed:** 2026-10-31 · Narrowed by [0014](0014-diagnosis-without-tracing.md), which counts SQLAlchemy queries without tracing
+**Status:** accepted · **Reviewed:** 2026-12-24 · Narrowed by [0014](0014-diagnosis-without-tracing.md), which counts SQLAlchemy queries without tracing
 
 ## Context
 
@@ -41,4 +41,4 @@ Tests in [`test_request_insights.py`](https://github.com/Vitaee/FastapiObserver/
 - **Holding lines creates them.** With `LOG_LEVEL_ON_ERROR=DEBUG`, the root logger is at `DEBUG`, so every `DEBUG` call in the process builds a record, and other handlers on the root logger receive it. Loggers you set below `LOG_LEVEL` yourself are held too.
 - **Totals only for sampled requests.** Unsampled spans never reach a span processor, so at a trace sampling ratio of 0.1, nine in ten request lines have no `db` or `http` field.
 - **Fixed limits.** 200 held lines per request, newest kept. An N+1 warning at 10 runs of one statement, written once per method, route and statement in each process.
-- **No log bytes in Prometheus multiprocess mode**, like the other log-queue metrics.
+- **No log bytes in Prometheus multiprocess mode**, like the other log-queue metrics. Fixed after 2.5.1: every worker now writes its own, and `/metrics` adds them up.

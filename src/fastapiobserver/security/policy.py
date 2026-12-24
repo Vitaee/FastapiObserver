@@ -1,5 +1,5 @@
 import os
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings
@@ -195,6 +195,13 @@ class SecurityPolicy(EnvLoadable, BaseModel):
         if preset_name:
             base = cls.from_preset(preset_name)
 
+        for field_name in ("redacted_fields", "redacted_headers"):
+            if field_name in overrides:
+                # Added to the list, not in place of it: naming one more field must
+                # not unmask passwords. SecurityPolicy(...) in code sets an exact list.
+                names = (*getattr(base, field_name), *overrides[field_name])
+                overrides[field_name] = tuple(dict.fromkeys(names))
+
         if not overrides:
             return base
         return base.model_copy(update=overrides)
@@ -217,6 +224,11 @@ class TrustedProxyPolicy(EnvLoadable, BaseModel):
 
 
 class _SecurityPolicySettings(InternalSettingsBase):
+
+    # An empty allowlist allows nothing. Ignoring it would allow everything.
+    _empty_lists: ClassVar[frozenset[str]] = frozenset(
+        {"OBS_HEADER_ALLOWLIST", "OBS_EVENT_KEY_ALLOWLIST", "OBS_BODY_CAPTURE_MEDIA_TYPES"}
+    )
 
     redaction_preset: str | None = Field(
         default=None,

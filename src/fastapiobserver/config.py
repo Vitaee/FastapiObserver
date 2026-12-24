@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import NoDecode, SettingsConfigDict
@@ -29,6 +30,9 @@ class ObservabilitySettings(InternalSettingsBase):
     model_config = SettingsConfigDict(
         extra="ignore", case_sensitive=False, populate_by_name=True, env_prefix="OBS_"
     )
+    _empty_lists: ClassVar[frozenset[str]] = frozenset(
+        {"OBS_METRICS_EXCLUDE_PATHS", "OBS_OTEL_EXCLUDED_URLS"}
+    )
 
     # --- identity ---
     app_name: str = Field(default="app", validation_alias="OBS_APP_NAME")
@@ -52,6 +56,10 @@ class ObservabilitySettings(InternalSettingsBase):
     # Requests at least this slow are written in full, sampled or not.
     log_slow_request_ms: float = Field(
         default=1000.0, gt=0, validation_alias="OBS_LOG_SLOW_REQUEST_MS"
+    )
+    # Paths and route templates whose successful requests get no line, unless slow.
+    log_exclude_paths: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(), validation_alias="OBS_LOG_EXCLUDE_PATHS"
     )
     log_dir: str | None = Field(default=None, validation_alias="OBS_LOG_DIR")
     log_queue_max_size: int = Field(
@@ -103,6 +111,10 @@ class ObservabilitySettings(InternalSettingsBase):
     metrics_format: MetricsFormat = Field(
         default="negotiate", validation_alias="OBS_METRICS_FORMAT"
     )
+    # Upper bounds of the request latency histogram's buckets. Empty keeps the default ones.
+    metrics_latency_buckets_seconds: Annotated[
+        tuple[Annotated[float, Field(gt=0, allow_inf_nan=False)], ...], NoDecode
+    ] = Field(default=(), validation_alias="OBS_METRICS_LATENCY_BUCKETS_SECONDS")
 
     # --- event loop ---
     # Log the blocking call's stack when the loop doesn't run for this long.
@@ -169,11 +181,20 @@ class ObservabilitySettings(InternalSettingsBase):
         parsed = parse_csv(value, optional=True, nullish_values=frozenset())
         return DEFAULT_METRICS_EXCLUDE_PATHS if parsed is None else parsed
 
-    @field_validator("metrics_exclude_paths")
+    @field_validator("log_exclude_paths", "metrics_latency_buckets_seconds", mode="before")
     @classmethod
-    def _normalize_metrics_exclude_paths(
-        cls, value: tuple[str, ...]
-    ) -> tuple[str, ...]:
+    def _parse_list(cls, value: object) -> object:
+        # The rest is left to Pydantic, which rejects what isn't a list.
+        return parse_csv(value) if isinstance(value, str) else value
+
+    @field_validator("metrics_latency_buckets_seconds")
+    @classmethod
+    def _sort_latency_buckets(cls, value: tuple[float, ...]) -> tuple[float, ...]:
+        return tuple(sorted(set(value)))
+
+    @field_validator("metrics_exclude_paths", "log_exclude_paths")
+    @classmethod
+    def _normalize_exclude_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(normalize_path(path, default="/") for path in value)
 
     @field_validator("otel_excluded_urls", mode="before")
@@ -255,10 +276,37 @@ def retired_env_vars() -> dict[str, str]:
     }
 
 
+def misspelled_env_vars(*also_read: str) -> dict[str, str]:
+    """The ``OBS_*`` variables that nothing reads, each with the name it resembles.
+
+    Other software uses the prefix too, so a name that resembles none is left alone.
+    """
+    known = {"OBS_PROFILE", *also_read}
+    known.update(name for name in _names_read(InternalSettingsBase) if name.startswith("OBS_"))
+    return {
+        name: resembled[0]
+        for name in os.environ
+        if name.upper().startswith("OBS_")
+        and name.upper() not in known
+        and (resembled := difflib.get_close_matches(name.upper(), known, n=1, cutoff=0.9))
+    }
+
+
+def _names_read(model: type[InternalSettingsBase]) -> set[str]:
+    """The variables that *model*, and the models derived from it, are read from."""
+    prefix = model.model_config.get("env_prefix", "")
+    names = {f"{prefix}{name}".upper() for name in model.model_fields}
+    for field in model.model_fields.values():
+        alias = field.validation_alias
+        names.update(map(str, alias.choices if isinstance(alias, AliasChoices) else [alias]))
+    return names.union(*map(_names_read, model.__subclasses__()))
+
+
 __all__ = [
     "ObservabilitySettings",
     "DEFAULT_METRICS_EXCLUDE_PATHS",
     "MetricsFormat",
     "LogQueueOverflowPolicy",
+    "misspelled_env_vars",
     "retired_env_vars",
 ]

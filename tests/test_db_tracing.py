@@ -3,6 +3,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy.engine import make_url
 
 import fastapiobserver.db_tracing as db_tracing
 from fastapiobserver.db_tracing import instrument_sqlalchemy, instrument_sqlalchemy_async
@@ -14,7 +15,7 @@ def _fresh_engine_registry(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _engine() -> MagicMock:
-    engine = MagicMock(url="postgresql://localhost/test")
+    engine = MagicMock(url=make_url("postgresql://app:s3cret@localhost/test?password=s3cret"))
     del engine.sync_engine
     return engine
 
@@ -43,9 +44,9 @@ def test_warns_when_opentelemetry_refuses_to_instrument(
     with caplog.at_level("INFO", logger="fastapiobserver.db_tracing"):
         instrument_sqlalchemy(_engine())
 
-    messages = [record.getMessage() for record in caplog.records]
-    assert "db_tracing.not_instrumented" in messages
-    assert "db_tracing.instrumented" not in messages
+    [record] = caplog.records
+    assert record.getMessage() == "db_tracing.not_instrumented"
+    assert record.event["engine_url"] == "postgresql://app:***@localhost/test"
 
 
 def test_non_async_engine_raises_type_error() -> None:

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from fastapiobserver import ObservabilitySettings, install_observability, observability_lifespan
-from fastapiobserver import diagnostics
+from fastapiobserver import library_metrics
 from fastapiobserver.logging import shutdown_logging
 from tests.helpers import capture_logs
 
@@ -41,8 +41,8 @@ def _loop_blocked_records(app: FastAPI, *paths: str) -> list[logging.LogRecord]:
 def test_blocking_call_in_async_endpoint_is_logged_with_its_stack(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reported: list[tuple[str, str]] = []
-    monkeypatch.setattr(diagnostics, "_listeners", [lambda *args: reported.append(args)])
+    reported: list[tuple[object, ...]] = []
+    monkeypatch.setattr(library_metrics, "_listeners", [lambda *args: reported.append(args)])
     app = FastAPI()
     _add_blocking_route(app)
 
@@ -55,7 +55,7 @@ def test_blocking_call_in_async_endpoint_is_logged_with_its_stack(
     assert record.levelno == logging.WARNING
     assert record.event["blocked_ms"] >= 100  # type: ignore[attr-defined]
     assert "_block_the_loop" in record.event["stack"]  # type: ignore[attr-defined]
-    assert reported == [("event_loop.blocked", "", 1)]  # what the metrics backend counts
+    assert reported == [("event_loop.blocked", (), 1)]  # what the metrics backends count
 
 
 def test_observability_lifespan_in_the_apps_own_lifespan_reports_a_block_once() -> None:

@@ -13,6 +13,8 @@ from typing import cast
 from ..config import LogQueueOverflowPolicy
 from .circuit_breaker import _report_logging_failure
 
+_LOGGER = logging.getLogger("fastapiobserver.logging")
+_DROP_WARNING_INTERVAL_SECONDS = 60.0
 # ponytail: caps the message text only. An object passed in `extra`, or as a
 # non-str argument, is not measured and stays referenced until its record is written.
 MAX_MESSAGE_CHARS = 32 * 1024
@@ -110,6 +112,10 @@ class LogQueueTelemetry:
             self._dropped_total += 1
             self._dropped_newest_total += 1
 
+    @property
+    def dropped_total(self) -> int:
+        return self._dropped_total  # one int, so it needs no lock
+
     def record_blocked(self) -> None:
         with self._lock:
             self._blocked_total += 1
@@ -158,15 +164,27 @@ class _FlushRecord(logging.LogRecord):
 
 
 class DrainingQueueListener(logging.handlers.QueueListener):
-    """Serialize sink I/O, including flushes, with deadlines on callers' waits."""
+    """Serialize sink I/O, including flushes, with deadlines on callers' waits.
+
+    Writes what *queue_handler* queued, and warns when that had to drop records.
+    """
 
     _sentinel = None
     _thread: threading.Thread | None
     _sentinel_enqueued = False
+    _reported_drops = 0
+    _next_drop_warning = 0.0
+
+    def __init__(
+        self, queue_handler: OverflowPolicyQueueHandler, *outputs: logging.Handler
+    ) -> None:
+        super().__init__(queue_handler.queue, *outputs, respect_handler_level=True)
+        self.queue_handler = queue_handler
 
     def handle(self, record: logging.LogRecord) -> None:
         if isinstance(record, _FlushRecord):
             try:
+                self._warn_of_drops()
                 for handler in self.handlers:
                     try:
                         handler.flush()
@@ -176,6 +194,33 @@ class DrainingQueueListener(logging.handlers.QueueListener):
                 record.done.set()
         else:
             super().handle(record)
+            if time.monotonic() >= self._next_drop_warning:
+                self._warn_of_drops()
+
+    def _warn_of_drops(self) -> None:
+        """Write how many records were dropped since the last such warning.
+
+        Straight to the outputs, after the filters that every record passes. In the
+        full queue it would push out another record, or be dropped itself.
+        """
+        telemetry = self.queue_handler.telemetry
+        dropped = telemetry.dropped_total - self._reported_drops
+        if dropped <= 0 or not _LOGGER.isEnabledFor(logging.WARNING):
+            return
+        self._reported_drops += dropped
+        self._next_drop_warning = time.monotonic() + _DROP_WARNING_INTERVAL_SECONDS
+        stats = telemetry.snapshot()
+        event = {
+            "dropped": dropped,
+            "queue_capacity": stats.queue_capacity,
+            "overflow_policy": stats.overflow_policy,
+        }
+        warning = _LOGGER.makeRecord(
+            _LOGGER.name, logging.WARNING, __file__, 0, "log_queue.dropped", (), None,
+            extra={"event": event, "_skip_enrichers": True},
+        )
+        if self.queue_handler.filter(warning):
+            super().handle(warning)
 
     def flush(self, timeout_seconds: float) -> bool:
         deadline = time.monotonic() + max(0.0, timeout_seconds)

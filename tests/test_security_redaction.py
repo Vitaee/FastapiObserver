@@ -2,15 +2,28 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Any
 from urllib.parse import parse_qsl
 
 import pytest
-from pydantic import SecretStr
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, SecretStr
 
-from fastapiobserver import ObservabilitySettings, StructuredJsonFormatter
+from fastapiobserver import (
+    ObservabilitySettings,
+    StructuredJsonFormatter,
+    install_observability,
+)
+from fastapiobserver.logging import shutdown_logging
 from fastapiobserver.middleware.events import _RequestEventBuilder, _sanitize_exception_message
 from fastapiobserver.security import SecurityPolicy, sanitize_event, strip_url_credentials
-from fastapiobserver.security.redaction import MAX_SANITIZE_DEPTH, redact_body
+from fastapiobserver.security.redaction import (
+    MAX_SANITIZE_DEPTH,
+    redact_body,
+    redact_error_text,
+)
+from tests.helpers import capture_logs
 
 
 def test_sanitize_event_masks_default_sensitive_fields() -> None:
@@ -85,7 +98,7 @@ def test_custom_camelcase_redacted_fields_and_headers_match_whole_words(
         "my_api_key": "s5",
         "myOauth2Token": "s6",
         "userSecretive": "visible1",
-        "otherSecret": "visible2",
+        "otherSetting": "visible2",
         "headers": {
             "X-Custom-Token": "h1",
             "Proxy-X-Custom-Token": "h2",
@@ -100,7 +113,7 @@ def test_custom_camelcase_redacted_fields_and_headers_match_whole_words(
         "my_api_key": "***",
         "myOauth2Token": "***",
         "userSecretive": "visible1",
-        "otherSecret": "visible2",
+        "otherSetting": "visible2",
         "headers": {
             "X-Custom-Token": "***",
             "Proxy-X-Custom-Token": "***",
@@ -109,11 +122,11 @@ def test_custom_camelcase_redacted_fields_and_headers_match_whole_words(
     }
     for policy in policies:
         assert sanitize_event(payload, policy) == expected
-        assert redact_body('{"myUserSecret":"s3","otherSecret":"ok"}', policy) == (
-            '{"myUserSecret":"***","otherSecret":"ok"}'
+        assert redact_body('{"myUserSecret":"s3","otherSetting":"ok"}', policy) == (
+            '{"myUserSecret":"***","otherSetting":"ok"}'
         )
-        assert redact_body("myUserSecret=s3&otherSecret=ok", policy) == (
-            "myUserSecret=***&otherSecret=ok"
+        assert redact_body("myUserSecret=s3&otherSetting=ok", policy) == (
+            "myUserSecret=***&otherSetting=ok"
         )
 
 
@@ -437,6 +450,111 @@ def test_url_credentials_are_stripped_from_text(text: str, expected: str) -> Non
     assert strip_url_credentials(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "(IntegrityError) failed: u.email\n[SQL: insert into u values (?, ?)]\n"
+            "[parameters: ('ada', 'h]ash')]\n(Background on this error at: https://e)",
+            "(IntegrityError) failed: u.email\n[SQL: insert into u values (?, ?)]\n"
+            "[parameters: ***]\n(Background on this error at: https://e)",
+        ),
+        (
+            "DETAIL:  Key (lower(email), org)=(ada (a) b, 4) already exists.",
+            "DETAIL:  Key (lower(email), org)=(***) already exists.",
+        ),
+        (
+            'Key (id)=(7) is still referenced from table "orders".',
+            'Key (id)=(***) is still referenced from table "orders".',
+        ),
+        (
+            "Key (room)=(ada) conflicts with existing key (room)=(bob).",
+            "Key (room)=(***) conflicts with existing key (room)=(***).",
+        ),
+        (
+            "Failing row contains (1, ada\nlovelace, null).\nCONTEXT:  COPY",
+            "Failing row contains (***).\nCONTEXT:  COPY",
+        ),
+        ("Duplicate entry 'ada' for key 'u.email'", "Duplicate entry '***' for key 'u.email'"),
+        ("The duplicate key value is (ada). (2627)", "The duplicate key value is (***). (2627)"),
+        (
+            "[type=int_parsing, input_value='ada', input_type=str]",
+            "[type=int_parsing, input_value=***, input_type=str]",
+        ),
+        ("no end: [parameters: ('ada', 'lovel", "no end: [parameters: ***"),
+        ("KeyError: 'name' in {'input': 5}", "KeyError: 'name' in {'input': 5}"),
+    ],
+)
+def test_values_that_errors_repeat_are_masked(text: str, expected: str) -> None:
+    assert redact_error_text(text) == expected
+
+
+def test_failed_requests_are_logged_without_the_data_they_failed_on() -> None:
+    sqlalchemy = pytest.importorskip("sqlalchemy")
+    engine = sqlalchemy.create_engine("sqlite://", poolclass=sqlalchemy.pool.StaticPool)
+
+    class User(BaseModel):
+        id: int
+
+    user_data = {"id": "ada@x"}  # stack traces quote the lines below, not this one
+    app = FastAPI()
+
+    @app.get("/query")
+    async def query() -> None:
+        try:
+            with engine.connect() as connection:
+                connection.execute(sqlalchemy.text("SELECT :id FROM missing"), user_data)
+        except sqlalchemy.exc.OperationalError as error:
+            raise RuntimeError("signup failed") from error
+
+    @app.get("/validate")
+    def validate() -> None:
+        User.model_validate(user_data)
+
+    @app.get("/respond", response_model=User)
+    def respond() -> dict[str, str]:
+        return user_data
+
+    install_observability(app, metrics_enabled=False)
+    collector = capture_logs()
+    client = TestClient(app, raise_server_exceptions=False)
+    statuses = [client.get(path).status_code for path in ("/query", "/validate", "/respond")]
+    shutdown_logging()
+
+    assert statuses == [500, 500, 500]
+    errors = [p["error"] for p in collector.payloads if "error" in p]
+    assert [e["type"] for e in errors] == [
+        "RuntimeError", "ValidationError", "ResponseValidationError",
+    ]
+    assert not [line for line in collector.lines if "ada@x" in line]
+    # What went wrong, and where, is still there.
+    assert "[SQL: SELECT ? FROM missing]" in errors[0]["stacktrace"]
+    assert "Input should be a valid integer" in errors[1]["message"]
+    assert "'loc': ('response', 'id')" in errors[2]["message"]
+
+
+@pytest.mark.parametrize("library", ["httpx", "httpx2"])
+def test_http_clients_do_not_log_the_urls_they_call_unless_asked(library: str) -> None:
+    module = pytest.importorskip(library)
+    client_logger = logging.getLogger(library)
+    original_level = client_logger.level
+
+    def logged_during_a_call() -> list[str]:
+        collector = capture_logs()
+        with module.Client(transport=module.MockTransport(lambda _: module.Response(200))) as c:
+            c.get("https://api.example.com/v1?key=k-123")
+        shutdown_logging()
+        return collector.lines
+
+    try:
+        client_logger.setLevel(logging.NOTSET)
+        assert logged_during_a_call() == []
+        client_logger.setLevel(logging.INFO)  # an application that wants the lines
+        assert "k-123" in logged_during_a_call()[0]
+    finally:
+        client_logger.setLevel(original_level)
+
+
 def test_exception_messages_are_stripped_and_truncated() -> None:
     assert len(_sanitize_exception_message("x" * 1000, max_length=256)) == 256
     event = _RequestEventBuilder(SecurityPolicy()).build(
@@ -453,21 +571,34 @@ def test_exception_messages_are_stripped_and_truncated() -> None:
     assert event["exception_message"] == "Failed: postgres://***:***@db.prod.internal:5432/mydb"
 
 
-def test_formatter_strips_credentials_from_error() -> None:
-    formatter = StructuredJsonFormatter(
-        ObservabilitySettings(app_name="t", service="t", environment="t")
-    )
+def _formatted_error(error: Exception) -> dict[str, Any]:
+    """The "error" object of the line that logs *error*, raised here."""
     try:
-        raise ConnectionError("could not connect to postgresql://admin:hunter2@db/app")
-    except ConnectionError as error:
+        raise error
+    except type(error):
         record = logging.LogRecord(
             "t", logging.ERROR, __file__, 1, "db.failed", None,
             (type(error), error, error.__traceback__),
         )
+    return json.loads(StructuredJsonFormatter(ObservabilitySettings()).format(record))["error"]
 
-    line = formatter.format(record)
 
-    assert "hunter2" not in line
-    error_payload = json.loads(line)["error"]
-    assert error_payload["message"] == "could not connect to postgresql://***:***@db/app"
-    assert "postgresql://***:***@db/app" in error_payload["stacktrace"]
+def test_formatter_strips_credentials_from_error() -> None:
+    error = _formatted_error(
+        ConnectionError("could not connect to postgresql://admin:hunter2@db/app")
+    )
+
+    assert "hunter2" not in str(error)
+    assert error["message"] == "could not connect to postgresql://***:***@db/app"
+    assert "postgresql://***:***@db/app" in error["stacktrace"]
+
+
+def test_a_long_error_keeps_the_start_and_end_of_its_text() -> None:
+    error = _formatted_error(ValueError("start " + "x" * 1_000_000 + " end"))
+
+    for text in (error["message"], error["stacktrace"]):
+        assert len(text) < 33_000
+        assert " characters cut] ..." in text
+        assert text.endswith(" end")
+    assert error["message"].startswith("start ")
+    assert error["stacktrace"].startswith("Traceback")

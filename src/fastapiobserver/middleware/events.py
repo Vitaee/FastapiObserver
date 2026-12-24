@@ -5,14 +5,19 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 from starlette.types import Scope
 
+from ..logging.queueing import MAX_MESSAGE_CHARS
 from ..request_context import UNMATCHED_ROUTE, RequestState, get_request_state, route_template
-from ..security import SecurityPolicy, strip_url_credentials
-from ..security.redaction import redact_body
+from ..routes import iter_routes
+from ..security import SecurityPolicy
+from ..security.redaction import redact_body, redact_error_text
 
 
 def _sanitize_exception_message(msg: str, *, max_length: int = 512) -> str:
-    """Strip credential patterns (e.g. ``://user:pass@``) from exception text."""
-    return strip_url_credentials(msg)[:max_length]
+    """Exception text without credentials or data values, cut to *max_length*.
+
+    Cut before too: this runs on the event loop, and a message can be megabytes long.
+    """
+    return redact_error_text(msg[:MAX_MESSAGE_CHARS])[:max_length]
 
 class _RequestEventBuilder:
     def __init__(self, policy: SecurityPolicy) -> None:
@@ -76,7 +81,7 @@ def _extract_route_template(scope: Scope, state: RequestState | None = None) -> 
 
     After routing, the scope holds the matched route's template (e.g.
     ``/users/{user_id}``). FastAPI doesn't record plain Starlette routes, such
-    as ones added with ``app.add_route()``, so those are matched here. Anything
+    as ones added with ``add_route()``, so those are matched here. Anything
     else reached no route, such as scanners, CORS preflights or requests an auth
     middleware rejected, and shares ``UNMATCHED_ROUTE`` instead of adding a time
     series per URL.
@@ -95,7 +100,7 @@ def _resolve_route_template(scope: Scope) -> str:
     if template:
         return template
     routes = getattr(scope.get("app"), "routes", ()) if scope.get("endpoint") is not None else ()
-    for route in routes:
+    for route in iter_routes(routes):
         path = getattr(route, "path", None)
         if path and route.matches(scope)[0] is not Match.NONE:
             return str(path)

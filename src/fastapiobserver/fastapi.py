@@ -12,20 +12,24 @@ from typing import Any, Literal, cast
 
 from fastapi import FastAPI
 
-from .config import ObservabilitySettings, retired_env_vars
+from .config import ObservabilitySettings, misspelled_env_vars, retired_env_vars
 from .db_queries import count_queries
 from .control_plane import RuntimeControlSettings, mount_control_plane
 from .logging import flush_logging, setup_logging
 from .gc_pauses import watch_gc
 from .loop_watchdog import EventLoopWatchdog
-from .profiles import apply_profile_context
+from .profiles import PROFILES, apply_profile_context, requested_profile
 from .metrics import (
     MetricsBackend,
     build_metrics_backend,
     collapse_dynamic_segments,
     mount_backend_metrics_endpoint,
 )
-from .middleware import RequestLoggingMiddleware
+from .metrics.prometheus import copying_polled_metrics
+from .middleware.request_logging import (
+    RequestLoggingMiddleware,
+    install_error_response_observer,
+)
 from .middleware.validation import install_validation_error_observer
 from .otel import (
     OTelLogsSettings,
@@ -36,11 +40,14 @@ from .otel import (
     install_otel_metrics,
 )
 from .otel.native import keep_native_logs_out
+from .otel.settings import invalid_otel_env_vars
 from .pools import watch_db_pool, watch_thread_pool
 from .propagation import install_request_id_propagation
-from .routes import check_routes
+from .routes import check_routes, iter_routes
 from .security import SecurityPolicy, TrustedProxyPolicy
+from .security.proxies import invalid_trusted_cidrs
 from .utils import endpoint_for_log as _endpoint_for_log
+from .utils import with_and_without_slash
 
 _LOGGER = logging.getLogger("fastapiobserver.fastapi")
 _REGISTERED_APPS: weakref.WeakSet[FastAPI] = weakref.WeakSet()
@@ -85,17 +92,9 @@ def install_observability(
     if _get_runtime_state(app) is not None:
         # A second run would replace logging and metrics but keep the first
         # middleware, leaving the app half on each call's settings.
-        _LOGGER.warning(
+        _warn(
             "observability.already_installed",
-            extra={
-                "event": {
-                    "message": (
-                        "install_observability() already ran for this app, so this "
-                        "call changes nothing."
-                    ),
-                },
-                "_skip_enrichers": True,
-            },
+            "install_observability() already ran for this app, so this call changes nothing.",
         )
         return
 
@@ -133,11 +132,19 @@ def install_observability(
     # --- 3. Metrics backend ---
     metrics_backend = _setup_metrics_backend(app, settings, metrics_enabled)
 
-    # --- 4. OTel tracing ---
+    # --- 4. OTel tracing and metrics ---
     if otel_settings and otel_settings.enabled:
         install_otel(app, settings, otel_settings)
+    # Before the database pools, which start their counters at zero.
+    if otel_metrics_settings and otel_metrics_settings.enabled:
+        install_otel_metrics(
+            settings,
+            otel_metrics_settings,
+            app=app,
+            otel_settings=otel_settings,
+        )
 
-    # --- 4b. Database pools, tracing + SQLCommenter ---
+    # --- 5. Database pools, tracing + SQLCommenter ---
     if db_engine is not None:
         engines = _as_engine_list(db_engine)
         for engine in engines:
@@ -146,15 +153,6 @@ def install_observability(
             count_queries(sync_engine)
         if otel_settings and otel_settings.enabled:
             _setup_database_tracing(engines, db_commenter_enabled, db_commenter_options)
-
-    # --- 5. OTel metrics ---
-    if otel_metrics_settings and otel_metrics_settings.enabled:
-        install_otel_metrics(
-            settings,
-            otel_metrics_settings,
-            app=app,
-            otel_settings=otel_settings,
-        )
 
     # --- 6. Middleware & Security Setup ---
     _setup_request_middleware(
@@ -180,46 +178,29 @@ def install_observability(
     if runtime_control_settings and runtime_control_settings.enabled:
         mount_control_plane(app, runtime_control_settings, trusted_proxy_policy)
 
-    retired = retired_env_vars()
-    if retired:
-        # Without this, a setting from 1.x would stop working silently.
-        _LOGGER.warning(
-            "observability.settings_retired",
-            extra={
-                "event": {
-                    "message": "These variables are no longer read; use the replacements.",
-                    "replacements": retired,
-                },
-                "_skip_enrichers": True,
-            },
-        )
-
-    if security_policy.redaction_mode == "hash" and security_policy.hash_key is None:
-        _LOGGER.warning(
-            "observability.redaction.hash_key_missing",
-            extra={
-                "event": {
-                    "message": (
-                        "Hashed values use a random key picked at startup, so they differ "
-                        "between processes and after a restart. Set OBS_REDACTION_HASH_KEY "
-                        "to keep them stable."
-                    ),
-                },
-                "_skip_enrichers": True,
-            },
-        )
+    _warn_about_environment(
+        read_elsewhere=runtime_control_settings.token_env_var,
+        otel_signals=(otel_settings, otel_logs_settings, otel_metrics_settings),
+    )
+    _warn_about_security(security_policy, trusted_proxy_policy)
 
     # --- 9. One line with the settings that took effect ---
+    profile = requested_profile()
     _LOGGER.info(
         "observability.configured",
         extra={
             "event": {
-                "profile": os.getenv("OBS_PROFILE", "").strip().lower() or None,
+                "profile": profile if profile in PROFILES else None,
                 "configure_logging": configure_logging,
                 "log_level": settings.log_level if configure_logging else None,
                 "log_level_on_error": settings.log_level_on_error if configure_logging else None,
                 "log_sample_rate": settings.log_sample_rate if configure_logging else None,
-                "log_slow_request_ms": settings.log_slow_request_ms if configure_logging else None,
+                "log_exclude_paths": settings.log_exclude_paths,
+                "log_slow_request_ms": (
+                    settings.log_slow_request_ms
+                    if configure_logging or settings.log_exclude_paths
+                    else None
+                ),
                 "loop_block_threshold_ms": settings.loop_block_threshold_ms,
                 "slow_query_ms": settings.slow_query_ms,
                 "metrics_path": (
@@ -262,6 +243,72 @@ def install_observability(
     )
 
 
+def _warn(name: str, message: str, **details: Any) -> None:
+    _LOGGER.warning(
+        name, extra={"event": {"message": message, **details}, "_skip_enrichers": True}
+    )
+
+
+def _warn_about_environment(
+    *,
+    read_elsewhere: str,
+    otel_signals: tuple[OTelSettings, OTelLogsSettings, OTelMetricsSettings],
+) -> None:
+    """Name the variables that would otherwise silently do nothing."""
+    profile = requested_profile()
+    if profile is not None and profile not in PROFILES:
+        _warn(
+            "observability.profile_unknown",
+            "OBS_PROFILE names no known profile, so no profile defaults were applied.",
+            profile=profile,
+            known_profiles=list(PROFILES),
+        )
+
+    retired = retired_env_vars()
+    if retired:
+        _warn(
+            "observability.settings_retired",
+            "These variables are no longer read; use the replacements.",
+            replacements=retired,
+        )
+
+    misspelled = misspelled_env_vars(read_elsewhere)
+    if misspelled:
+        _warn(
+            "observability.settings_misspelled",
+            "Nothing reads these variables. Each is listed with the setting it resembles.",
+            did_you_mean=misspelled,
+        )
+
+    invalid = invalid_otel_env_vars(*otel_signals)
+    if invalid:
+        _warn(
+            "observability.settings_invalid",
+            "These variables have a value that can't be used, so they count as unset.",
+            variables=invalid,
+        )
+
+
+def _warn_about_security(
+    security_policy: SecurityPolicy, trusted_proxy_policy: TrustedProxyPolicy
+) -> None:
+    """Name the settings that protect less, or trust less, than they seem to."""
+    if security_policy.redaction_mode == "hash" and security_policy.hash_key is None:
+        _warn(
+            "observability.redaction.hash_key_missing",
+            "Hashed values use a random key picked at startup, so they differ between "
+            "processes and after a restart. Set OBS_REDACTION_HASH_KEY to keep them stable.",
+        )
+
+    invalid_cidrs = invalid_trusted_cidrs(trusted_proxy_policy)
+    if invalid_cidrs:
+        _warn(
+            "observability.trusted_cidrs_invalid",
+            "These trusted networks aren't IP addresses or networks, so they match no proxy.",
+            invalid=invalid_cidrs,
+        )
+
+
 def _setup_structured_logging(
     app: FastAPI,
     settings: ObservabilitySettings,
@@ -296,6 +343,13 @@ def _setup_structured_logging(
         logs_mode=logs_mode,
         extra_handlers=extra_handlers,
     )
+    if otel_logs_settings and otel_logs_settings.enabled and otel_log_handler is None:
+        _warn(
+            "observability.otel_logs_not_exported",
+            "OTLP log export is on, but no logs are exported. Set OBS_OTEL_LOGS_MODE to "
+            "`both` or `otlp`, and install `fastapi-observer[otel]`.",
+            logs_mode=logs_mode,
+        )
 
 
 def _setup_metrics_backend(
@@ -312,6 +366,7 @@ def _setup_metrics_backend(
         environment=settings.environment,
         exemplars_enabled=settings.exemplars_enabled,
         backend=settings.metrics_backend,
+        latency_buckets_seconds=settings.metrics_latency_buckets_seconds,
     )
 
     mount_backend_metrics_endpoint(
@@ -368,21 +423,13 @@ def _setup_request_middleware(
     if (
         security_policy.log_request_body or security_policy.log_response_body
     ) and app.user_middleware:
-        _LOGGER.warning(
+        _warn(
             "observability.body_capture.middleware_order",
-            extra={
-                "event": {
-                    "message": (
-                        "Body capture works best when observability middleware is the "
-                        "outermost middleware."
-                    ),
-                    "existing_middleware": [
-                        getattr(middleware.cls, "__name__", str(middleware.cls))
-                        for middleware in app.user_middleware
-                    ],
-                },
-                "_skip_enrichers": True,
-            },
+            "Body capture works best when observability middleware is the outermost middleware.",
+            existing_middleware=[
+                getattr(middleware.cls, "__name__", str(middleware.cls))
+                for middleware in app.user_middleware
+            ],
         )
 
     for middleware in app.user_middleware:
@@ -399,6 +446,8 @@ def _setup_request_middleware(
         metrics_backend=metrics_backend,
         configure_logging=configure_logging,
     )
+    install_error_response_observer(app)
+
 
 def _get_runtime_state(app: FastAPI) -> ObservabilityRuntimeState | None:
     return getattr(app.state, "_observability_state", None)
@@ -406,11 +455,11 @@ def _get_runtime_state(app: FastAPI) -> ObservabilityRuntimeState | None:
 def _auto_discover_excluded_routes(app: FastAPI, settings: ObservabilitySettings) -> None:
     """Auto-discover routes like /docs, /openapi.json, or include_in_schema=False."""
     # Build a set of paths to exclude
-    excluded = set(settings.metrics_exclude_paths)
+    excluded = set(with_and_without_slash(settings.metrics_exclude_paths))
     if settings.metrics_path:
         excluded.update(_build_exclude_path_variants(settings.metrics_path))
 
-    for route in app.routes:
+    for route in iter_routes(app.routes):
         path = getattr(route, "path", None)
         if not path:
             continue
@@ -484,14 +533,15 @@ async def observability_lifespan(app: FastAPI) -> typing.AsyncGenerator[typing.A
             watchdog = EventLoopWatchdog(state.settings.loop_block_threshold_ms / 1000)
             watchdog.start()
 
-    try:
-        yield {}
-    finally:
-        if watchdog:
-            watchdog.stop()
-        if state:
-            state.lifespan_running = False  # a reused TestClient starts the app again
-        _teardown_observability(app)
+    with copying_polled_metrics():  # around the teardown, which writes the last log lines
+        try:
+            yield {}
+        finally:
+            if watchdog:
+                watchdog.stop()
+            if state:
+                state.lifespan_running = False  # a reused TestClient starts the app again
+            _teardown_observability(app)
 
 
 def _register_observability_lifespan(app: FastAPI) -> None:

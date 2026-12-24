@@ -19,6 +19,8 @@ from .queueing import DrainingQueueListener, OverflowPolicyQueueHandler, _LOG_QU
 
 _LOGGER = logging.getLogger("fastapiobserver.logging")
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# These log each call's full URL at INFO, and its path or query can hold a key.
+_HTTP_CLIENT_LOGGERS = ("httpx", "httpx2")
 
 
 def get_managed_output_handlers() -> list[logging.Handler]:
@@ -59,7 +61,7 @@ def flush_logging(timeout_seconds: float = 5.0) -> bool:
     listener = state._QUEUE_LISTENER
     if listener is None:
         return True
-    return cast(DrainingQueueListener, listener).flush(timeout_seconds)
+    return listener.flush(timeout_seconds)
 
 
 def _teardown_handlers_locked(suppress_errors: bool = True) -> None:
@@ -216,11 +218,7 @@ def setup_logging(
         set_log_level(level)
         root_logger.addHandler(queue_handler)
 
-        listener = DrainingQueueListener(
-            log_queue,
-            *managed_output_handlers,
-            respect_handler_level=True,
-        )
+        listener = DrainingQueueListener(queue_handler, *managed_output_handlers)
         listener.start()
         state._QUEUE_LISTENER = listener
         state._MANAGED_OUTPUT_HANDLERS = managed_output_handlers
@@ -231,6 +229,10 @@ def setup_logging(
             uvicorn_logger = logging.getLogger(name)
             uvicorn_logger.handlers = []
             uvicorn_logger.propagate = True
+        for name in _HTTP_CLIENT_LOGGERS:
+            client_logger = logging.getLogger(name)
+            if client_logger.level == logging.NOTSET:  # a level the application set stays
+                client_logger.setLevel(logging.WARNING)
 
 
 def set_log_level(level: int) -> None:
@@ -298,6 +300,8 @@ def _restart_queue_listener_in_child() -> None:
     state._LOGGING_LOCK = threading.Lock()
     for module_name, attribute, factory in (
         ("fastapiobserver.logging.volume", "_LOCK", threading.Lock),
+        # The parent's lines aren't the child's, and every worker would count them.
+        ("fastapiobserver.logging.volume", "_BYTES_BY_ROUTE", dict),
         ("fastapiobserver.request_context", "_CALLS_LOCK", threading.Lock),
         ("fastapiobserver.otel.settings", "_RUNTIME_LOCK", threading.RLock),
         ("fastapiobserver.plugins", "_LOCK", threading.RLock),
@@ -315,29 +319,16 @@ def _restart_queue_listener_in_child() -> None:
         _LOG_QUEUE_TELEMETRY._lock = threading.Lock()
         for breaker in state._SINK_CIRCUIT_BREAKERS:
             breaker._lock = threading.Lock()
-        old_queue = cast(queue.Queue[logging.LogRecord], listener.queue)
+        queue_handler = listener.queue_handler
+        old_queue = cast(queue.Queue[logging.LogRecord], queue_handler.queue)
         new_queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=old_queue.maxsize)
         _LOG_QUEUE_TELEMETRY.reset(
             log_queue=new_queue,
             queue_capacity=new_queue.maxsize,
             overflow_policy=_LOG_QUEUE_TELEMETRY._overflow_policy,
         )
-
-        # Re-attach the new queue to the OverflowPolicyQueueHandler if present
-        for handler in state._MANAGED_HANDLERS:
-            from .queueing import OverflowPolicyQueueHandler
-
-            if (
-                isinstance(handler, OverflowPolicyQueueHandler)
-                and getattr(handler, "queue", None) is old_queue
-            ):
-                handler.queue = new_queue
-
-        new_listener = DrainingQueueListener(
-            new_queue,
-            *listener.handlers,
-            respect_handler_level=listener.respect_handler_level,
-        )
+        queue_handler.queue = new_queue
+        new_listener = DrainingQueueListener(queue_handler, *listener.handlers)
         state._QUEUE_LISTENER = new_listener
         new_listener.start()
 

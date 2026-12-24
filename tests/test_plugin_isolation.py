@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.responses import Response
 
+from fastapiobserver import install_observability
+from fastapiobserver.logging import shutdown_logging
 from fastapiobserver.plugins import (
     apply_log_filters,
     apply_log_enrichers,
@@ -13,6 +18,7 @@ from fastapiobserver.plugins import (
     register_log_filter,
     register_metric_hook,
 )
+from tests.helpers import capture_logs
 
 
 def _request() -> Request:
@@ -83,3 +89,28 @@ def test_log_filter_failures_are_isolated() -> None:
 
     record = logging.makeLogRecord({"levelno": logging.INFO, "msg": "ok"})
     assert apply_log_filters(record) is True
+
+
+def test_the_plugin_guides_example_drops_only_the_monitors_successful_checks() -> None:
+    guide = Path(__file__).parents[1] / "docs/plugins.md"
+    example = guide.read_text(encoding="utf-8").split("```python\n")[1].split("```")[0]
+    exec(example, {})  # registers its plugins
+    app = FastAPI()
+
+    @app.get("/{status}")
+    def answer(status: int) -> Response:
+        return Response(status_code=status)
+
+    install_observability(app, metrics_enabled=False)
+    collector = capture_logs()
+    for client_ip in ("203.0.113.7", "198.51.100.4"):
+        client = TestClient(app, client=(client_ip, 50000))
+        client.get("/200")
+        client.get("/503")
+    shutdown_logging()
+
+    assert {line["git_sha"] for line in collector.payloads} == {"abc123"}
+    events = [line["event"] for line in collector.payloads]
+    assert [(event["client_ip"], event["status_code"]) for event in events] == [
+        ("203.0.113.7", 503), ("198.51.100.4", 200), ("198.51.100.4", 503),
+    ]

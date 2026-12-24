@@ -12,7 +12,7 @@ NO_REQUEST = "<none>"
 
 _LOCK = threading.Lock()
 _BYTES_BY_ROUTE: dict[str, int] = {}
-# Off until the Prometheus collector that exports the counts is registered.
+# Off until something exports the counts.
 COUNTING = False
 
 

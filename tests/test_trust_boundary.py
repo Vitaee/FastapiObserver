@@ -5,12 +5,17 @@ import logging
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver.middleware import _resolve_request_id
 from fastapiobserver.middleware.ip import _IpResolver
 from fastapiobserver.request_context import get_request_id
-from fastapiobserver.security import TrustedProxyPolicy, resolve_client_ip
+from fastapiobserver.security import (
+    TrustedProxyPolicy,
+    is_trusted_client_ip,
+    resolve_client_ip,
+)
 
 
 def _build_app(trusted_proxy_policy: TrustedProxyPolicy) -> FastAPI:
@@ -76,6 +81,52 @@ def test_forwarded_for_uses_rightmost_hop_outside_trusted_proxies() -> None:
     assert resolve_client_ip("198.51.100.1", [(b"x-forwarded-for", b"6.6.6.6")], policy) == (
         "198.51.100.1"
     )
+
+
+@pytest.mark.parametrize(
+    ("forwarded_for", "client_ip"),
+    [
+        # Azure's and AWS's load balancers can add the port.
+        (b"203.0.113.7:51234", "203.0.113.7"),
+        (b"[2001:db8::1]:443", "2001:db8::1"),
+        (b"198.51.100.9, 10.0.0.5:44321", "198.51.100.9"),
+        (b"198.51.100.9, ::ffff:10.0.0.5", "198.51.100.9"),
+        (b"203.0.113.7, unknown", "unknown"),
+    ],
+)
+def test_forwarded_addresses_are_read_as_proxies_write_them(
+    forwarded_for: bytes, client_ip: str
+) -> None:
+    policy = TrustedProxyPolicy(honor_forwarded_headers=True)
+
+    assert resolve_client_ip("10.0.0.5", [(b"x-forwarded-for", forwarded_for)], policy) == client_ip
+
+
+def test_an_ipv4_peer_of_an_ipv6_socket_is_trusted_like_any_other() -> None:
+    policy = TrustedProxyPolicy()
+
+    assert is_trusted_client_ip("::ffff:10.0.0.5", policy)
+    assert not is_trusted_client_ip("::ffff:203.0.113.7", policy)
+    assert resolve_client_ip("::ffff:10.0.0.5", [], policy) == "10.0.0.5"
+
+
+@pytest.mark.parametrize(
+    ("policy", "accepted"),
+    [
+        (TrustedProxyPolicy(), True),
+        (TrustedProxyPolicy(trusted_cidrs=("10.0.0.0/8",)), False),  # no local proxies
+    ],
+)
+def test_request_id_of_a_local_proxy_is_accepted_when_uvicorn_hides_the_proxy(
+    policy: TrustedProxyPolicy, accepted: bool
+) -> None:
+    server = ProxyHeadersMiddleware(_build_app(policy), trusted_hosts="127.0.0.1")
+    client = TestClient(server, client=("127.0.0.1", 50000))
+    headers = {"x-forwarded-for": "203.0.113.7", "x-request-id": "from-nginx"}
+
+    response = client.get("/request-id", headers=headers)
+
+    assert (response.json()["request_id"] == "from-nginx") is accepted
 
 
 @pytest.mark.parametrize("honor_forwarded_headers", [False, True])

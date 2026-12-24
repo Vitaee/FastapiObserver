@@ -28,7 +28,7 @@ import logging
 from typing import Any
 
 from .db_queries import count_queries
-from .utils import lazy_import
+from .utils import db_url_for_log, lazy_import
 
 _LOGGER = logging.getLogger("fastapiobserver.db_tracing")
 
@@ -92,7 +92,7 @@ def instrument_sqlalchemy(
         commenter_options=commenter_options or _DEFAULT_COMMENTER_OPTIONS,
     )
 
-    event = {"engine_url": str(engine.url), "commenter_enabled": enable_commenter}
+    event = {"engine_url": db_url_for_log(engine.url), "commenter_enabled": enable_commenter}
     if not instrumentor.is_instrumented_by_opentelemetry:
         # OpenTelemetry refuses unsupported SQLAlchemy versions and only logs it.
         _LOGGER.warning(

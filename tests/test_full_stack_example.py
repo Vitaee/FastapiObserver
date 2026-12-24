@@ -16,7 +16,16 @@ from urllib.parse import parse_qs, urlsplit
 import httpx2
 import pytest
 
-from tests.helpers import records, subprocess_env, uvicorn_server, wait_for, wait_record
+from fastapiobserver.library_metrics import LIBRARY_METRICS
+from fastapiobserver.polled_metrics import POLLED_METRICS
+from tests.helpers import (
+    prometheus_name,
+    records,
+    subprocess_env,
+    uvicorn_server,
+    wait_for,
+    wait_record,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -249,8 +258,6 @@ def test_failure_lab_local_mode_runs_standalone() -> None:
 
 
 def test_alerts_and_grafana_dashboard_cover_all_diagnostic_metrics() -> None:
-    from fastapiobserver.metrics.prometheus import _DIAGNOSTIC_COUNTERS, _SINK_COUNTERS
-
     alerts_path = ROOT / "examples/full_stack/config/alerts.yml"
     prometheus_cfg = (ROOT / "examples/full_stack/config/prometheus.yml").read_text(
         encoding="utf-8"
@@ -279,19 +286,35 @@ def test_alerts_and_grafana_dashboard_cover_all_diagnostic_metrics() -> None:
         for ox1, oy1, ox2, oy2 in boxes[index + 1 :]:
             assert x2 <= ox1 or ox2 <= x1 or y2 <= oy1 or oy2 <= y1
 
-    prometheus_source = (ROOT / "src/fastapiobserver/metrics/prometheus.py").read_text(
-        encoding="utf-8"
-    )
-    known_metrics = set(re.findall(r"fastapiobserver_[a-z0-9_]+", prometheus_source))
-    known_metrics.update(f"fastapiobserver_sink_circuit_breaker_{key}" for key in _SINK_COUNTERS)
+    known_metrics = {
+        prometheus_name(name, metric)
+        for name, metric in (LIBRARY_METRICS | POLLED_METRICS).items()
+    }
+    diagnostic_counters = {
+        prometheus_name(name, metric)
+        for name, metric in LIBRARY_METRICS.items()
+        if not name.startswith("websocket.")
+    }
 
     for text in (alerts_text, dashboard_text):
         referenced = set(re.findall(r"fastapiobserver_[a-z0-9_]+", text))
         assert referenced <= known_metrics
 
-    diagnostic_counters = {spec[0] for spec in _DIAGNOSTIC_COUNTERS.values()}
     assert diagnostic_counters <= set(re.findall(r"fastapiobserver_[a-z0-9_]+", alerts_text))
     assert diagnostic_counters <= set(re.findall(r"fastapiobserver_[a-z0-9_]+", dashboard_text))
+
+
+def test_the_metrics_reference_lists_every_library_metric_with_its_labels() -> None:
+    guide = (ROOT / "docs/advanced.md").read_text(encoding="utf-8")
+    documented = {
+        name: tuple(labels.split(", ")) if labels else ()
+        for name, labels in re.findall(r"^- `(fastapiobserver_\w+)(?:\{(.+?)\})?`", guide, re.M)
+    }
+
+    assert documented == {
+        prometheus_name(name, metric): metric.labels
+        for name, metric in (LIBRARY_METRICS | POLLED_METRICS).items()
+    }
 
 
 def test_batched_query_returns_the_same_data_with_one_query(demo_server) -> None:

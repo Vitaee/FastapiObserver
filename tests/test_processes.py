@@ -79,6 +79,7 @@ def test_multiprocess_workers_are_summed_at_metrics(
     app = FastAPI()
     mount_metrics_endpoint(app)
     body = TestClient(app).get("/metrics").text
+    filtered = TestClient(app).get("/metrics", params={"name[]": "http_requests_total"}).text
 
     [line] = [
         line
@@ -90,6 +91,166 @@ def test_multiprocess_workers_are_summed_at_metrics(
                    if line.startswith("http_request_duration_seconds_count{")
                    and 'path="/orders"' in line]
     assert float(histogram.rsplit(" ", 1)[1]) == 10.0
+    assert line in filtered
+    assert histogram not in filtered
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="can't tell there if a worker still runs")
+def test_running_workers_are_added_up_and_a_killed_one_is_left_out(tmp_path: Path) -> None:
+    pytest.importorskip("prometheus_client")
+    script = """
+        import json, sys
+        from fastapi import FastAPI, WebSocket
+        from fastapi.testclient import TestClient
+        from fastapiobserver import ObservabilitySettings, install_observability
+
+        app = FastAPI()
+
+        @app.websocket("/chat")
+        async def chat(websocket: WebSocket):
+            await websocket.accept()
+            await websocket.receive_text()
+
+        install_observability(
+            app, ObservabilitySettings(log_queue_max_size=100), metrics_enabled=True
+        )
+        with TestClient(app) as client, client.websocket_connect("/chat"):
+            for _ in sys.stdin:
+                print("metrics", json.dumps(client.get("/metrics").text), flush=True)
+        """
+
+    def scrape(worker: subprocess.Popen[str]) -> dict[str, float]:
+        assert worker.stdin and worker.stdout
+        print(file=worker.stdin, flush=True)
+        [exposed] = [next(line for line in worker.stdout if line.startswith("metrics "))]
+        lines = json.loads(exposed.removeprefix("metrics ")).splitlines()
+        samples = (line.rsplit(" ", 1) for line in lines if not line.startswith("#"))
+        return {series: float(value) for series, value in samples}
+
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-c", textwrap.dedent(script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PROMETHEUS_MULTIPROC_DIR": str(tmp_path)},
+        )
+        for _ in range(2)
+    ]
+    try:
+        killed, survivor = workers
+        scrape(killed)  # it runs
+        both = scrape(survivor)
+        killed.kill()
+        killed.wait()
+        one = scrape(survivor)
+    finally:
+        for worker in workers:
+            worker.kill()
+            worker.communicate()
+
+    gauges = {
+        'fastapiobserver_websocket_active_sessions{route="/chat"}': 1,
+        "fastapiobserver_log_queue_capacity": 100,
+        "fastapiobserver_threadpool_limit": 40,
+        'fastapiobserver_sink_circuit_breaker_state_info{sink="stdout",state="closed"}': 1,
+        'fastapiobserver_sink_circuit_breaker_state_info{sink="stdout",state="open"}': 0,
+    }
+    assert {series: both[series] for series in gauges} == {s: 2 * v for s, v in gauges.items()}
+    assert {series: one[series] for series in gauges} == gauges
+    # What the killed worker counted did happen.
+    enqueued = "fastapiobserver_log_queue_enqueued_total"
+    assert one[enqueued] >= both[enqueued] > 0
+
+
+def test_a_workers_metrics_stay_current_while_it_runs_and_are_complete_when_it_stops(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("prometheus_client")
+    _run(
+        """
+        import threading
+        import time
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from fastapiobserver import install_observability
+        from fastapiobserver.logging import get_log_queue_stats
+        from fastapiobserver.metrics import prometheus
+
+        def enqueued():
+            [value] = [
+                sample.value
+                for family in prometheus._registry_to_scrape(by_name=False).collect()
+                for sample in family.samples
+                if sample.name == "fastapiobserver_log_queue_enqueued_total"
+            ]
+            return value
+
+        app = FastAPI()
+        install_observability(app, metrics_enabled=True)
+        prometheus._COPY_INTERVAL_SECONDS = 0.01
+        with TestClient(app) as client:
+            client.get("/")
+            deadline = time.monotonic() + 5
+            while enqueued() != get_log_queue_stats()["enqueued_total"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+        prometheus._COPY_INTERVAL_SECONDS = 60
+        with TestClient(app) as client:  # it starts again
+            client.get("/")
+            assert enqueued() < get_log_queue_stats()["enqueued_total"]
+        assert enqueued() == get_log_queue_stats()["enqueued_total"]
+        for thread in threading.enumerate():
+            if thread.name == "fastapiobserver-metrics":
+                thread.join(5)  # far less than the interval
+                assert not thread.is_alive()
+        """,
+        env={"PROMETHEUS_MULTIPROC_DIR": str(tmp_path)},
+    )
+
+
+def test_copied_counts_go_on_when_their_source_starts_again_or_fails(tmp_path: Path) -> None:
+    pytest.importorskip("prometheus_client")
+    stdout = _run(
+        """
+        from fastapiobserver import ObservabilitySettings, setup_logging
+        from fastapiobserver.metrics import build_metrics_backend, prometheus
+
+        setup_logging(ObservabilitySettings())
+        build_metrics_backend(True)
+        copier = prometheus.PrometheusMetricsBackend._POLLED_METRICS_COPIER
+
+        def copy(value):
+            readings = [("log_queue.enqueued", (), value), ("threadpool.busy", (), value)]
+            prometheus.read_polled_metrics = lambda: readings
+            copier.copy()
+
+        def fail():
+            raise RuntimeError("no values")
+
+        copy(5)
+        copy(5)
+        copy(8)
+        copy(2)  # logging was set up again, which starts its counts at zero
+        prometheus.read_polled_metrics = fail
+        copier.copy()  # doesn't raise
+        copy(3)
+
+        samples = {
+            sample.name: sample.value
+            for family in prometheus._registry_to_scrape(by_name=False).collect()
+            for sample in family.samples
+        }
+        assert samples["fastapiobserver_log_queue_enqueued_total"] == 8 + 3
+        assert samples["fastapiobserver_threadpool_busy"] == 3
+        """,
+        env={"PROMETHEUS_MULTIPROC_DIR": str(tmp_path)},
+    )
+
+    [failure] = [json.loads(line) for line in stdout.splitlines() if "metrics.copy.failed" in line]
+    assert failure["level"] == "ERROR"
+    assert failure["error"]["message"] == "no values"
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
@@ -98,10 +259,14 @@ def test_child_statistics_never_touch_the_inherited_queue_mutex() -> None:
         """
         import logging, os, signal
         from fastapiobserver import ObservabilitySettings, setup_logging
-        from fastapiobserver.logging import get_log_queue_stats, flush_logging
-        from fastapiobserver.logging import state
+        from fastapiobserver.logging import get_log_bytes_by_route, get_log_queue_stats
+        from fastapiobserver.logging import flush_logging, state, volume
 
+        volume.start_counting()
         setup_logging(ObservabilitySettings())
+        logging.getLogger("parent").warning("counted in the parent")
+        flush_logging()
+        assert get_log_bytes_by_route()
         old_queue = state._QUEUE_LISTENER.queue
         old_queue.mutex.acquire()
         pid = os.fork()
@@ -110,6 +275,7 @@ def test_child_statistics_never_touch_the_inherited_queue_mutex() -> None:
             signal.alarm(2)
             assert get_log_queue_stats()["queue_size"] == 0
             assert get_log_queue_stats()["enqueued_total"] == 0
+            assert get_log_bytes_by_route() == {}
             logging.getLogger("child").warning("child statistics work")
             flush_logging()
             os._exit(0)

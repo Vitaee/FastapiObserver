@@ -32,7 +32,8 @@ and exceptions. Body-capture controls and captured-body masking still apply,
 but `SecurityPolicy` does not sanitize the application's output handlers.
 `OBS_LOG_*` pipeline controls (levels, sampling, held logs, files, queues and
 sinks), registered log filters/enrichers and `otel_logs_settings` do not configure
-the application pipeline. Runtime-control requests to change log levels return `409`.
+the application pipeline. `OBS_LOG_EXCLUDE_PATHS` does apply, because it decides which
+request lines are logged at all. Runtime-control requests to change log levels return `409`.
 Request metrics, database/HTTP diagnostics, the event-loop watchdog and optional
 tracing and metric export remain available; see
 [OpenTelemetry ownership](opentelemetry.md#application-owned-logging-and-opentelemetry).
@@ -52,7 +53,7 @@ Request middleware emits one primary event per HTTP request or WebSocket session
 | `request.completed` | `INFO` | Successful HTTP response (`< 400`) |
 | `request.client_error` | `WARNING` | Client-side HTTP errors (`4xx`) |
 | `request.server_error` | `ERROR` | Server-side HTTP errors (`5xx` without exception) |
-| `request.failed` | `ERROR` + traceback | Unhandled exception in HTTP request path |
+| `request.failed` | `ERROR` + traceback | Unhandled exception in HTTP request path. `status_code` is what the client got, also from your app's own `Exception` handler |
 | `request.cancelled` | `WARNING` | Cancelled before completion (`status_code` is `499` if no response started) |
 | `request.client_disconnected` | `WARNING` | Application received `http.disconnect` before response completion and ran on (`after_disconnect_ms` and `after_disconnect_calls` report wasted work). See [servers](servers.md) |
 | `websocket.closed` | `INFO` | Accepted WebSocket closed by either side, including a client disconnect the handler does not catch (`close_code`, `messages_sent`, `messages_received`, `bytes_sent`, `bytes_received`) |
@@ -114,6 +115,19 @@ OBS_LOG_SLOW_REQUEST_MS=1000    # Always keep requests >= 1000 ms
 - WebSocket sessions are not sampled. A session can stay open for hours, so its lines are written as they happen.
 - Decisions use OpenTelemetry's `TraceIdRatioBased` rule when a `trace_id` is present, or a hash of `request_id` otherwise, keeping whole requests aligned across services.
 
+## Leaving out health checks
+
+Probes and metric scrapes can write most of an app's request lines. To leave them out:
+
+```bash
+OBS_LOG_EXCLUDE_PATHS=/health,/metrics
+```
+
+- Requests to these paths write no `request.completed` line. A request that ends with a `4xx`, a `5xx` or an exception, or takes `OBS_LOG_SLOW_REQUEST_MS` or longer, still writes its line.
+- An entry is a full path or a route template, such as `/jobs/{job_id}`, with or without a trailing slash. `/health` does not match `/healthcare`.
+- Lines your own code logs during these requests are still written.
+- Metrics and traces have lists of their own: [`OBS_METRICS_EXCLUDE_PATHS`](configuration.md#metrics) and `OBS_OTEL_EXCLUDED_URLS`.
+
 ## Calls that block the event loop
 
 A synchronous call inside `async def` (`requests.get`, `time.sleep`, sync DB driver) stalls every concurrent request on that worker. Enable the watchdog via the `production` profile (`250 ms`) or explicitly:
@@ -158,7 +172,7 @@ Two pools make requests wait without using CPU:
 {"level": "WARNING", "logger": "fastapiobserver.pools", "message": "db.pool_exhausted", "event": {"engine": "postgresql://app@db/orders", "checked_out": 15, "limit": 15}}
 ```
 
-The pool gauges and counters on `/metrics` are listed under [metrics](advanced.md#metrics).
+To see how full they are before that happens, use the [pool metrics](advanced.md#thread-and-connection-pools).
 
 ## JSON Schema Contract
 
@@ -171,11 +185,12 @@ The pool gauges and counters on `/metrics` are listed under [metrics](advanced.m
 | `event` | Structured request/diagnostic payload |
 | `error` | Structured exception payload (`type`, `message`, `stacktrace`, `fingerprint`) |
 
-Exception payloads include `error.fingerprint` (a 128-bit digest of the exception type and normalized call frames, excluding dynamic message text and line numbers) and automatically strip credentials from URLs in `error.message` and `error.stacktrace` (`postgresql://***:***@db/app`).
+Exception payloads include `error.fingerprint` (a 128-bit digest of the exception type and normalized call frames, excluding dynamic message text and line numbers) and mask URL credentials and the values that database and validation errors repeat in `error.message` and `error.stacktrace`. See [what redaction covers](security.md#what-redaction-covers). Either text loses its middle when it is longer than 32 KiB.
 
 ## Output, Queue, and Shutdown Behavior
 
-- Local JSON logs write to `stdout` by default; set `OBS_LOG_DIR` for rotating file logs, or `logs_mode` (`local_json`, `otlp`, `both`) when OTel logs are enabled.
+- JSON logs go to `stdout`. `OBS_LOG_DIR` also writes them to a rotating `app.log` there, which worker processes can share, except on Windows. For OTLP, set `OBS_OTEL_LOGS_ENABLED=true` and `OBS_OTEL_LOGS_MODE` to `both`, or to `otlp` to drop the local logs.
 - Uvicorn logs route through the same queue, and duplicate `uvicorn.access` lines are suppressed automatically.
-- The bounded in-memory queue supports `drop_oldest` (default), `drop_newest`, and `block`, with per-sink circuit breakers. See [bounded queue](advanced.md#bounded-queue-and-overflow-policy) and [sink circuit breaker](advanced.md#sink-circuit-breaker).
+- HTTPX's `INFO` line for each call is off, because [its URL can hold a key](security.md#what-redaction-covers). `logging.getLogger("httpx").setLevel(logging.INFO)` turns it on.
+- The bounded in-memory queue supports `drop_oldest` (default), `drop_newest`, and `block`, with per-sink circuit breakers. When it is full and drops lines, a `log_queue.dropped` warning says how many. See [bounded queue](advanced.md#bounded-queue-and-overflow-policy) and [sink circuit breaker](advanced.md#sink-circuit-breaker).
 - `flush_logging(timeout_seconds=5.0)` and `shutdown_logging()` drain queued records cleanly when the FastAPI lifespan ends or at process exit (`atexit`).

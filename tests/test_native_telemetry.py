@@ -17,7 +17,7 @@ from fastapiobserver import (
 )
 from fastapiobserver.logging import shutdown_logging
 import fastapiobserver.otel.logs as otel_logs_module
-from tests.helpers import capture_logs
+from tests.helpers import capture_logs, import_otel_logs
 
 pytest.importorskip("fastapi.telemetry")
 trace_api = pytest.importorskip("opentelemetry.trace")
@@ -82,8 +82,8 @@ def test_instrumentation_traces_when_fastapi_tracing_is_off(span_exporter: Any) 
 def test_fastapi_does_not_export_its_own_logs_past_redaction(
     monkeypatch: pytest.MonkeyPatch, span_exporter: Any, tracing: bool
 ) -> None:
-    in_memory_logs = pytest.importorskip("opentelemetry.sdk._logs.export")
-    logs_api = pytest.importorskip("opentelemetry._logs")
+    in_memory_logs = import_otel_logs("opentelemetry.sdk.logs.export")
+    logs_api = import_otel_logs("opentelemetry.logs")
     exported = in_memory_logs.InMemoryLogRecordExporter()
     monkeypatch.setattr(otel_logs_module, "build_otlp_exporter", lambda *_: exported)
     app = FastAPI()

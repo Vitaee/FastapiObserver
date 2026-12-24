@@ -3,6 +3,8 @@
 Extend behavior without editing package internals:
 
 ```python
+import logging
+
 from fastapiobserver import (
     register_log_enricher,
     register_log_filter,
@@ -15,8 +17,11 @@ def add_git_sha(payload: dict) -> dict:
     return payload
 
 
-def drop_health_probe(record) -> bool:
-    return "health" not in record.getMessage().lower()
+def drop_uptime_monitor(record) -> bool:
+    # Every request logs the same message. What tells them apart is in the event.
+    event = getattr(record, "event", None)
+    is_monitor = isinstance(event, dict) and event.get("client_ip") == "203.0.113.7"
+    return not is_monitor or record.levelno >= logging.WARNING  # keep failed checks
 
 
 def track_slow_requests(request, response, duration):
@@ -25,11 +30,14 @@ def track_slow_requests(request, response, duration):
 
 
 register_log_enricher("git_sha", add_git_sha)
-register_log_filter("drop_health_probe", drop_health_probe)
+register_log_filter("drop_uptime_monitor", drop_uptime_monitor)
 register_metric_hook("slow_requests", track_slow_requests)
 ```
 
 Plugin failures are isolated and do not crash request handling.
+
+To leave out requests by path, such as health checks, you don't need a filter: set
+[`OBS_LOG_EXCLUDE_PATHS`](logging.md#leaving-out-health-checks).
 
 ### Custom Metrics Backend Registry
 
@@ -55,6 +63,12 @@ def build_my_backend(*, service: str, environment: str, exemplars_enabled: bool)
 
 register_metrics_backend("my_backend", build_my_backend)
 ```
+
+With `OBS_METRICS_LATENCY_BUCKETS_SECONDS` set, the factory also gets
+`latency_buckets_seconds`, a tuple of numbers.
+
+A custom backend gets HTTP requests only. The diagnostic counters and WebSocket metrics
+go to Prometheus and OTLP.
 
 ### Formatter callables
 

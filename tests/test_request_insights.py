@@ -9,7 +9,7 @@ import logging
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, WebSocket
+from fastapi import Depends, FastAPI, Response, WebSocket
 from fastapi.testclient import TestClient
 import pytest
 
@@ -164,6 +164,44 @@ def test_unsampled_requests_write_only_warnings_unless_they_fail_or_are_slow() -
     assert {"slow detail", "fail detail", "request.failed", "outside a request"} <= set(messages)
     [completed] = [p for p in collector.payloads if p["message"] == "request.completed"]
     assert completed["event"]["path"] == "/slow"
+
+
+@pytest.mark.parametrize("configure_logging", [True, False])
+def test_an_excluded_path_gets_a_request_line_only_when_something_is_wrong(
+    caplog: pytest.LogCaptureFixture, configure_logging: bool
+) -> None:
+    app = FastAPI()
+
+    @app.get("/health/")
+    @app.get("/{page}")
+    @app.get("/jobs/{job_id}")
+    async def answer(status: int = 200, wait: float = 0.0) -> Response:
+        await asyncio.sleep(wait)
+        return Response(status_code=status)
+
+    install_observability(
+        app,
+        ObservabilitySettings(
+            log_exclude_paths=("/health", "/jobs/{job_id}", "/favicon.ico"),
+            log_slow_request_ms=100,
+        ),
+        configure_logging=configure_logging,
+        metrics_enabled=False,
+    )
+    client = TestClient(app)
+    with caplog.at_level(logging.INFO):
+        for path in ("/health/", "/jobs/7", "/favicon.ico", "/healthcare"):
+            client.get(path)
+        for query in ("status=404", "status=503", "wait=0.11"):
+            client.get(f"/health/?{query}")
+
+    lines = [record for record in caplog.records if record.message.startswith("request.")]
+    assert [(line.message, line.event["path"]) for line in lines] == [
+        ("request.completed", "/healthcare"),
+        ("request.client_error", "/health/"),
+        ("request.server_error", "/health/"),
+        ("request.completed", "/health/"),  # the slow one
+    ]
 
 
 def test_sampling_follows_the_trace_id_as_opentelemetry_does() -> None:

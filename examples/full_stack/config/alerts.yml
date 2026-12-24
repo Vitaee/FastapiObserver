@@ -56,6 +56,21 @@ groups:
             Route {{ $labels.route }} on {{ $labels.job }} held SQLAlchemy connections out of
             the pool for >= 100 ms beyond query time without an outbound HTTP call.
 
+      - alert: FastAPIDBPoolNearlyFull
+        expr: |
+          sum(fastapiobserver_db_pool_checked_out) by (job, engine)
+          /
+          sum(fastapiobserver_db_pool_limit) by (job, engine)
+          > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Database pool nearly full on {{ $labels.job }} ({{ $labels.engine }})"
+          description: >-
+            More than 90% of the connections that {{ $labels.job }} may open to
+            {{ $labels.engine }} have been in use for 5 minutes. Requests wait once all are.
+
       - alert: FastAPIDBPoolExhausted
         expr: sum(increase(fastapiobserver_db_pool_exhausted_total[5m])) by (job, engine) > 0
         for: 1m
@@ -130,6 +145,22 @@ groups:
           description: >-
             More than 5% of HTTP requests to {{ $labels.service }} in {{ $labels.environment }}
             returned 5xx over the last 5 minutes.
+
+      - alert: FastAPIWebSocketSessionsFailing
+        expr: |
+          (
+            sum(rate(fastapiobserver_websocket_sessions_total{outcome="failed"}[5m])) by (job, route)
+            /
+            sum(rate(fastapiobserver_websocket_sessions_total[5m])) by (job, route)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "WebSocket sessions failing on {{ $labels.job }} {{ $labels.route }}"
+          description: >-
+            More than 5% of the WebSocket sessions that ended on {{ $labels.route }}
+            ({{ $labels.job }}) raised an exception. Check websocket.failed error logs.
 
       - alert: FastAPILogQueueDropping
         expr: sum(increase(fastapiobserver_log_queue_dropped_total[5m])) by (job, reason) > 0

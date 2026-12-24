@@ -3,11 +3,11 @@ Structured JSON logging configuration for Grafana + Loki.
 Provides a StructuredJsonFormatter that outputs logs in a format optimized
 for Loki ingestion with automatic request ID correlation.
 """
+import json
 import logging
 import os
 from datetime import datetime, timezone
 from logging.config import dictConfig
-import orjson
 from request_context import get_request_id, get_user_context
 
 class StructuredJsonFormatter(logging.Formatter):
@@ -51,7 +51,7 @@ class StructuredJsonFormatter(logging.Formatter):
         if record.exc_info:
             log_dict["exception"] = self._format_exception(record)
             
-        return orjson.dumps(log_dict, default=str).decode("utf-8")
+        return json.dumps(log_dict, default=str)
     
     def _format_timestamp(self, record: logging.LogRecord) -> str:
         dt = datetime.fromtimestamp(record.created, tz=timezone.utc)

@@ -111,8 +111,12 @@ the stream until its final body send, or until interruption if it never finishes
 In **Explore → Prometheus**, inspect:
 
 ```promql
-fastapiobserver_db_pool_checked_out
-fastapiobserver_db_pool_limit
+# Share of each database pool in use:
+sum(fastapiobserver_db_pool_checked_out) by (job, engine)
+  / sum(fastapiobserver_db_pool_limit) by (job, engine)
+
+# Which routes write the most logs, in bytes per second:
+topk(5, sum(rate(fastapiobserver_log_bytes_total[5m])) by (job, route))
 
 # How often each diagnostic fired:
 fastapiobserver_db_n_plus_one_total
@@ -132,7 +136,7 @@ histogram_quantile(
 )
 ```
 
-Ready-to-import Prometheus alert rules for these counters live in `config/alerts.yml` (loaded by `config/prometheus.yml`). The **API Overview** dashboard (`config/grafana/dashboards/api-overview.json`) displays request rates, latency, errors, CPU, memory, all ten diagnostic counters across database/HTTP, runtime stalls, and 422 validation errors, plus Loki logs. Use its service dropdown to compare the three app instances.
+Ready-to-import Prometheus alert rules for these metrics live in `config/alerts.yml` (loaded by `config/prometheus.yml`). The **API Overview** dashboard (`config/grafana/dashboards/api-overview.json`) displays request rates, latency, errors, CPU, memory, all ten diagnostic counters across database/HTTP, runtime stalls, 422 validation errors, pool and log queue usage, and log volume by route, plus Loki logs. Use its service dropdown to compare the three app instances.
 
 ## Cross-service correlation
 

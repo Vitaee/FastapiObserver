@@ -13,15 +13,10 @@ from .._version import __version__
 from ..config import ObservabilitySettings
 from ..plugins import apply_log_enrichers
 from ..request_context import get_request_id, get_span_id, get_trace_id, get_user_context
-from ..security import SecurityPolicy, sanitize_record, strip_url_credentials
-from ..utils import lazy_import
+from ..security import SecurityPolicy, sanitize_record
+from ..security.redaction import redact_error_text
+from .queueing import MAX_MESSAGE_CHARS
 from .volume import count_log_bytes
-
-orjson: Any
-try:
-    orjson = lazy_import("orjson")
-except ModuleNotFoundError:  # pragma: no cover
-    orjson = None
 
 LOG_SCHEMA_VERSION = "1.0.0"
 
@@ -123,15 +118,12 @@ def _as_dict(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _json_dumps(payload: dict[str, Any]) -> str:
-    if orjson is not None:
-        try:
-            return str(orjson.dumps(payload, default=str), "utf-8")
-        except TypeError:
-            # default= can't help with what orjson refuses outright, such as an
-            # integer past 64 bits. The standard library writes those, and a
-            # line that fails here is lost and counts against the sink.
-            pass
-    return json.dumps(payload, ensure_ascii=True, default=str)
+    try:
+        return json.dumps(payload, default=str, allow_nan=False)
+    except ValueError:
+        # JSON has no NaN or Infinity, and log stores reject a line that holds one.
+        line = json.dumps(payload, default=str)
+        return json.dumps(json.loads(line, parse_constant=lambda _: None))
 
 
 def _build_structured_error(
@@ -151,17 +143,25 @@ def _build_structured_error(
 
     exc_type, exc_value, exc_tb = exc_info
     error_type = exc_type.__name__ if exc_type is not None else "Exception"
-    # Connection errors repeat the URL they failed on, password included.
-    error_message = strip_url_credentials(str(exc_value)) if exc_value is not None else ""
-    stacktrace = strip_url_credentials(formatter.formatException(exc_info))
-    fingerprint = _generate_error_fingerprint(error_type, exc_tb)
-
     return {
         "type": error_type,
-        "message": error_message,
-        "stacktrace": stacktrace,
-        "fingerprint": fingerprint,
+        "message": _error_text(str(exc_value)) if exc_value is not None else "",
+        "stacktrace": _error_text(formatter.formatException(exc_info)),
+        "fingerprint": _generate_error_fingerprint(error_type, exc_tb),
     }
+
+
+def _error_text(text: str) -> str:
+    """*text* redacted, and without its middle if it's longer than a log message may be.
+
+    A stack trace starts with where the error came from and ends with what it was.
+    """
+    text = redact_error_text(text)
+    cut = len(text) - MAX_MESSAGE_CHARS
+    if cut <= 0:
+        return text
+    half = MAX_MESSAGE_CHARS // 2
+    return f"{text[:half]}... [{cut} characters cut] ...{text[-half:]}"
 
 
 def _generate_error_fingerprint(error_type: str, exc_tb: TracebackType | None) -> str:

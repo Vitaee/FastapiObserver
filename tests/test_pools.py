@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from types import SimpleNamespace
 
 import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx2
 import pytest
+from sqlalchemy.engine import make_url
 
 from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver import pools
@@ -92,20 +92,20 @@ class _Engine:
 
     def __init__(self, pool: _QueuePool) -> None:
         self.pool = pool
-        self.url = SimpleNamespace(render_as_string=lambda hide_password: "postgresql://app@db/orders")
+        self.url = make_url("postgresql://app:s3cret@db/orders?password=s3cret")
 
 
 def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> None:
     pool = _QueuePool(size=2, max_overflow=1)
-    engine = _Engine(pool)
+    engines = [_Engine(pool), _Engine(_QueuePool(size=5, max_overflow=0))]  # one database
     app = FastAPI()
 
     @app.get("/ping")
     async def ping() -> dict[str, str]:
         return {}
 
-    install_observability(app, ObservabilitySettings(), metrics_enabled=True, db_engine=engine)
-    exhausted = {"engine": "postgresql://app@db/orders"}
+    install_observability(app, ObservabilitySettings(), metrics_enabled=True, db_engine=engines)
+    exhausted = {"engine": "postgresql://app:***@db/orders"}
     name = "fastapiobserver_db_pool_exhausted_total"
     # Present before the first exhaustion, so that one shows as an increase.
     assert prometheus_client.REGISTRY.get_sample_value(name, exhausted) is not None
@@ -119,14 +119,20 @@ def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> N
 
     [warning] = _warnings(caplog, "db.pool_exhausted")
     assert warning.event == {  # type: ignore[attr-defined]
-        "engine": "postgresql://app@db/orders",
+        **exhausted,
         "checked_out": 3,
         "limit": 3,
     }
+    # The two pools share a label, so they are one series.
     metrics = prometheus_client.generate_latest().decode()
-    assert 'fastapiobserver_db_pool_checked_out{engine="postgresql://app@db/orders"} 3.0' in metrics
-    assert 'fastapiobserver_db_pool_limit{engine="postgresql://app@db/orders"} 3.0' in metrics
+    label = 'engine="postgresql://app:***@db/orders"'
+    assert f"fastapiobserver_db_pool_checked_out{{{label}}} 3.0" in metrics
+    assert f"fastapiobserver_db_pool_limit{{{label}}} 8.0" in metrics
+    assert metrics.count(f"fastapiobserver_db_pool_limit{{{label}}}") == 1
     assert _counted("fastapiobserver_db_pool_exhausted_total", **exhausted) - counted == 2
+    # Found by name too, though there may have been no pool when /metrics was set up.
+    by_name = client.get("/metrics", params={"name[]": "fastapiobserver_db_pool_limit"}).text
+    assert f"fastapiobserver_db_pool_limit{{{label}}} 8.0" in by_name
 
 
 def test_threadpool_gauges_wait_for_an_app_to_start(monkeypatch: pytest.MonkeyPatch) -> None:

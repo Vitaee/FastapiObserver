@@ -115,6 +115,17 @@ def _app_code_location() -> dict[str, str | int] | None:
         return None
 
 
+def _without_trailing_comment(statement: str) -> str:
+    """*statement* as the application wrote it.
+
+    SQLCommenter ends every statement with its trace ID, so with tracing on no two
+    runs of one statement have the same text.
+    """
+    if not statement.rstrip("; ").endswith("*/"):
+        return statement
+    return statement.rpartition("/*")[0].rstrip() or statement
+
+
 def _add_error(errors: dict[str, int], error: str) -> None:
     if error not in errors and len(errors) >= _MAX_ERROR_CATEGORIES:
         error = "other"
@@ -246,6 +257,8 @@ class RequestState:
             repeated = slow = None
             targets = self.statements if kind == "db" else self.http_targets
             if statement:
+                if kind == "db":
+                    statement = _without_trailing_comment(statement)
                 # SQL is never retained in request state or emitted by diagnostics.
                 fingerprint = sha256(statement.encode("utf-8", errors="replace")).hexdigest()
                 if fingerprint in targets or len(targets) < _MAX_REQUEST_STATEMENTS:
@@ -476,7 +489,8 @@ class RequestState:
         self.after_disconnect_calls = None
         self.http_span_ids.clear()
         self.held_logs = None
-        self.user_context = None
+        if self.operation_id is not None:
+            self.user_context = None
         self._call_owner_token = None
         self.sql = None
         self.call_sources.clear()
@@ -531,9 +545,17 @@ def set_request_id(value: str | None) -> None:
     _request_id_var.set(value)
 
 
+def _in_closed_operation(state: RequestState | None) -> bool:
+    """Whether *state* is an experimental operation's that is over.
+
+    Its context ends with it. An HTTP request's doesn't: a task the request started
+    can outlive it, and still logs its request ID and user.
+    """
+    return state is not None and state.closed and state.operation_id is not None
+
+
 def get_request_id() -> str | None:
-    state = _request_state_var.get()
-    if state is not None and state.closed:
+    if _in_closed_operation(_request_state_var.get()):
         return None
     return _request_id_var.get()
 
@@ -584,7 +606,7 @@ def set_user_context(value: dict[str, Any] | None) -> None:
 
 def get_user_context() -> dict[str, Any] | None:
     request_state = _request_state_var.get()
-    if request_state is not None and request_state.closed:
+    if _in_closed_operation(request_state):
         return None
     if request_state is not None and request_state.user_context is not None:
         return request_state.user_context

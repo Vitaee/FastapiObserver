@@ -23,6 +23,8 @@ its startup lines and its access line appear as plain text beside the JSON lines
 uvicorn.run(app, host="0.0.0.0", port=8000, log_config=None)
 ```
 
+Uvicorn's own handling of `X-Forwarded-For`, on by default, works with the library's; see [behind a proxy](security.md#behind-a-proxy).
+
 ## gunicorn with `UvicornWorker`
 
 Request lines and your app's logs are JSON by default. Gunicorn's own lines (`Starting gunicorn`, `Booting worker`, signals) come from the master process, which never imports your app, so they stay plain text unless gunicorn is told to use the JSON formatter.
@@ -61,22 +63,18 @@ With `--preload`, Gunicorn imports your app and runs `install_observability()` i
 
 ### Prometheus multiprocess mode
 
-Configure a shared directory before starting Gunicorn workers:
+A scrape of `/metrics` reaches one worker. To get the totals of all of them, set a directory that they share before Gunicorn or Uvicorn starts:
 
 ```bash
 export PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus-metrics
 rm -rf "$PROMETHEUS_MULTIPROC_DIR" && mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 ```
 
-```python
-# gunicorn.conf.py
-from fastapiobserver import mark_prometheus_process_dead
-
-def child_exit(server, worker):
-    mark_prometheus_process_dead(worker.pid)
-```
-
-In multiprocess mode, `/metrics` exports request metrics and the diagnostic counters, but not the per-process gauges. See [metrics](advanced.md#metrics).
+- **Every [metric](advanced.md#metrics) of the library is a total**, gauges included: three workers with 40 threads each show a limit of 120. An `_info` metric counts the workers.
+- **Pool and log pipeline metrics are up to 5 seconds old.** Each worker writes them every 5 seconds and when it stops. A worker that gets killed takes its last few seconds with it.
+- **Gauges of workers that no longer run are dropped** at the next scrape. Only if you serve the metrics from an endpoint of your own, call `mark_prometheus_process_dead(worker.pid)` in Gunicorn's `child_exit` hook. On Windows, a killed worker's gauges stay until the directory is emptied.
+- **Give each container its own directory.** The files are named after process IDs, which repeat between containers.
+- **The CPU, memory and garbage collection metrics** of `prometheus_client`, such as `process_cpu_seconds_total`, aren't available in this mode.
 
 ## Granian
 

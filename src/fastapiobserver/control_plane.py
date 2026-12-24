@@ -200,7 +200,6 @@ class _RuntimeControlEnvSettings(InternalSettingsBase):
         default="/_observability/control",
         validation_alias="OBS_RUNTIME_CONTROL_PATH",
     )
-    auth_mode: Literal["token"] = "token"
     token_env_var: str = Field(
         default="OBSERVABILITY_CONTROL_TOKEN",
         validation_alias="OBS_RUNTIME_CONTROL_TOKEN_ENV_VAR",
