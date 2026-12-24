@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-24
+
 ### Fixed
 - Two ways in which a worker could stop answering for good. Python may run a garbage collection, and with it the cleanup of an unclosed SQLAlchemy session, at almost any moment. If the library was counting a call or a log line right then, the cleanup waited for a lock that its own thread held. The log queue had the same problem when a background task failed while lines were waiting.
 - One value that can't be turned into text no longer costs lines. Five in a row stopped all output to stdout for 30 seconds, errors included. Now the line is written without that value.
@@ -29,6 +31,7 @@ All notable changes to this project will be documented in this file.
 - With tracing on, only senders in `OBS_TRUSTED_CIDRS` can continue a trace. Anyone could choose the trace ID of their request, attach it to someone else's trace, or have every request sampled. If callers outside those networks should continue their traces, add their addresses. A proxy that connects over a Unix socket now counts as local, for request IDs too.
 - `event.validation_errors` and the `field` label of `fastapiobserver_http_validation_errors_total` no longer contain keys that the client chose, such as an email address used as a key. They show `<key>`. A client could also use up the 256 values of that label.
 - An exception logged as a value in `event` is masked like exception text elsewhere.
+- Fields named `passwords`, `secrets`, `cookies`, `api_keys`, `access_tokens` or `refresh_tokens` are masked by default, and so are names that hold one of these, such as `client_secrets`. Only the singular names were. `tokens` by itself stays visible, because it is usually a count.
 
 ## [2.6.0] - 2026-12-24
 

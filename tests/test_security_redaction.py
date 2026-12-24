@@ -166,6 +166,8 @@ def test_logging_a_database_model_never_queries_the_database() -> None:
         "new_password", "current_password", "passwordConfirmation", "password2",
         "accessToken", "refreshToken", "clientSecret", "id_token", "X-Auth-Token",
         "secret_key", "x_api_key", "APIKey",
+        "passwords", "clientSecrets", "session_cookies", "api_keys", "accessTokens",
+        "refresh_tokens",
     ],
 )
 def test_names_holding_a_sensitive_word_are_masked(name: str) -> None:
