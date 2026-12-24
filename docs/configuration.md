@@ -68,7 +68,7 @@ Notes:
 | `OBS_LOG_SLOW_REQUEST_MS` | `1000` | With sampling, requests that take at least this long are written in full |
 | `OBS_LOOP_BLOCK_THRESHOLD_MS` | `250` with the `production` profile, off otherwise | Write `event_loop.blocked`, with the stack of the blocking call, when the event loop doesn't run for this many milliseconds. See [calls that block the event loop](logging.md#calls-that-block-the-event-loop) |
 | `OBS_SLOW_QUERY_MS` | `1000` | Tag a request with `db.slow_query` when one SQLAlchemy statement takes at least this many milliseconds |
-| `OBS_LOG_DIR` | - | Optional file log directory |
+| `OBS_LOG_DIR` | - | Also write the logs to `app.log` in this directory, rotated at 10 MB with five backups. Worker processes can share it, except on Windows |
 | `OBS_LOG_QUEUE_MAX_SIZE` | `10000` | Max in-memory records in core log queue |
 | `OBS_LOG_QUEUE_OVERFLOW_POLICY` | `drop_oldest` | Queue overflow behavior: `drop_oldest`, `drop_newest`, `block` |
 | `OBS_LOG_QUEUE_BLOCK_TIMEOUT_SECONDS` | `1.0` | Timeout used by `block` policy before dropping newest |

@@ -8,14 +8,11 @@ from fastapiobserver.logging.circuit_breaker import SinkCircuitBreakerHandler
 from fastapiobserver.logging.queueing import _LOG_QUEUE_TELEMETRY, OverflowPolicyQueueHandler
 
 
-def test_restart_in_child_gives_managed_handlers_a_new_empty_queue(monkeypatch):
+def test_restart_in_child_gives_the_queue_handler_a_new_empty_queue(monkeypatch):
     old_queue = queue.Queue(maxsize=10)
     old_queue.put_nowait(logging.makeLogRecord({"msg": "logged before the fork"}))
     handler = Mock(spec=OverflowPolicyQueueHandler, queue=old_queue)
-    monkeypatch.setattr(state, "_MANAGED_HANDLERS", {handler})
-    monkeypatch.setattr(state, "_QUEUE_LISTENER", Mock(
-        queue=old_queue, handlers=[], respect_handler_level=True,
-    ))
+    monkeypatch.setattr(state, "_QUEUE_LISTENER", Mock(queue_handler=handler, handlers=[]))
 
     _restart_queue_listener_in_child()
     listener = state._QUEUE_LISTENER
@@ -38,7 +35,8 @@ def test_restart_in_child_ignores_locks_held_at_fork():
         recovery_timeout_seconds=1,
     )
     held = [old_queue.mutex, _LOG_QUEUE_TELEMETRY._lock, breaker._lock]
-    listener = Mock(queue=old_queue, handlers=[], respect_handler_level=True)
+    handler = Mock(spec=OverflowPolicyQueueHandler, queue=old_queue)
+    listener = Mock(queue_handler=handler, handlers=[])
     saved = (state._QUEUE_LISTENER, state._SINK_CIRCUIT_BREAKERS, _LOG_QUEUE_TELEMETRY._lock)
     state._QUEUE_LISTENER = listener
     state._SINK_CIRCUIT_BREAKERS = [breaker]

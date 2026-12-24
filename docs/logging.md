@@ -175,8 +175,8 @@ Exception payloads include `error.fingerprint` (a 128-bit digest of the exceptio
 
 ## Output, Queue, and Shutdown Behavior
 
-- Local JSON logs write to `stdout` by default; set `OBS_LOG_DIR` for rotating file logs, or `logs_mode` (`local_json`, `otlp`, `both`) when OTel logs are enabled.
+- JSON logs go to `stdout`. `OBS_LOG_DIR` also writes them to a rotating `app.log` there, which worker processes can share, except on Windows. For OTLP, set `OBS_OTEL_LOGS_ENABLED=true` and `OBS_OTEL_LOGS_MODE` to `both`, or to `otlp` to drop the local logs.
 - Uvicorn logs route through the same queue, and duplicate `uvicorn.access` lines are suppressed automatically.
-- The bounded in-memory queue supports `drop_oldest` (default), `drop_newest`, and `block`, with per-sink circuit breakers. See [bounded queue](advanced.md#bounded-queue-and-overflow-policy) and [sink circuit breaker](advanced.md#sink-circuit-breaker).
 - HTTPX's `INFO` line for each call is off, because [its URL can hold a key](security.md#what-redaction-covers). `logging.getLogger("httpx").setLevel(logging.INFO)` turns it on.
+- The bounded in-memory queue supports `drop_oldest` (default), `drop_newest`, and `block`, with per-sink circuit breakers. When it is full and drops lines, a `log_queue.dropped` warning says how many. See [bounded queue](advanced.md#bounded-queue-and-overflow-policy) and [sink circuit breaker](advanced.md#sink-circuit-breaker).
 - `flush_logging(timeout_seconds=5.0)` and `shutdown_logging()` drain queued records cleanly when the FastAPI lifespan ends or at process exit (`atexit`).

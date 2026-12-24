@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `log_queue.dropped`: a warning that says how many lines a full log queue dropped. It is written at the first drop, then at most once a minute and when the app stops. Before, only `/metrics` told, and not in Prometheus multiprocess mode.
 - Startup warnings for settings that would silently do nothing. `observability.settings_misspelled` names an `OBS_*` variable that nothing reads and the setting it resembles, such as `OBS_LOG_LEVEL` for `OBS_LOG_LEVL`. `observability.trusted_cidrs_invalid` names the entries of `OBS_TRUSTED_CIDRS` that aren't networks. `observability.otel_logs_not_exported` says that `OBS_OTEL_LOGS_ENABLED=true` exports nothing, because `OBS_OTEL_LOGS_MODE` is still `local_json` or the `[otel]` extra is missing.
 - `observability.profile_unknown`: a startup warning when `OBS_PROFILE` names no known profile. `OBS_PROFILE=prod` used to apply nothing, not even the `strict` redaction preset, without a word.
 
@@ -24,6 +25,7 @@ All notable changes to this project will be documented in this file.
 - An `OTEL_*` variable with a value the library can't use no longer stops the app. `OTEL_METRIC_EXPORT_INTERVAL=30s`, a malformed pair in `OTEL_RESOURCE_ATTRIBUTES` or the argument of a sampler that the library doesn't have was enough, even with all export off. Such a value counts as unset, as the OpenTelemetry specification asks, and `observability.settings_invalid` names it when it matters. Export intervals under a second are used, and `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` is sent as `http/protobuf` instead of over gRPC.
 - The request ID of a proxy on the same host is accepted with Uvicorn's default flags. Uvicorn puts the client's address in place of the proxy's, so the library took the request for one from an unknown address and made up another ID.
 - Trusted proxies are recognized when the server listens on IPv6, where `10.0.0.5` arrives as `::ffff:10.0.0.5`. Before, their request IDs were dropped and `client_ip` was the proxy's address. They are also recognized in an `X-Forwarded-For` with ports, as Azure Application Gateway sends it, where `client_ip` could be the proxy's address too.
+- Worker processes can share `OBS_LOG_DIR`. Each one used to rotate the file once it was full, so backups were deleted long before their time: with four Uvicorn workers, 1,019 of 4,500 lines were gone before the files had reached their total limit. On Windows, processes still can't share a file.
 
 ### Security
 - The query string of a database URL, which can hold a password, as SQL Server's `odbc_connect` does, is no longer in the `engine` label of the pool metrics, the `db.pool_exhausted` warning or the `db_tracing.instrumented` line. Engines whose URLs are otherwise the same now share one series, which adds up their pools. Two engines with the same URL used to give two conflicting series.

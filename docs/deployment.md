@@ -67,7 +67,8 @@ service:
 
 OTLP data sent during a Collector outage is lost; put durable retry queues in
 the Collector. A full log queue drops records too: alert on
-`fastapiobserver_log_queue_dropped_total`.
+`fastapiobserver_log_queue_dropped_total`, or on the `log_queue.dropped` warning if you
+don't collect metrics.
 
 Redaction presets cover the library's log output. Span attributes and events
 follow the OpenTelemetry provider's policy, so check URLs, query strings and

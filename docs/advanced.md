@@ -30,6 +30,16 @@ settings = ObservabilitySettings(
 )
 ```
 
+When a full queue drops lines, a warning says how many:
+
+```json
+{"level": "WARNING", "logger": "fastapiobserver.logging", "message": "log_queue.dropped", "event": {"dropped": 481, "queue_capacity": 20000, "overflow_policy": "drop_oldest"}}
+```
+
+The first drop is reported at once, later ones at most once a minute and when the app stops.
+The warning skips the queue, so it can't be dropped itself. A larger `OBS_LOG_QUEUE_MAX_SIZE`
+helps against bursts. If lines are dropped all the time, log less or to a faster output.
+
 ### Sink circuit breaker
 
 Every output sink (including custom sinks registered via `register_sink(MySink())`) is wrapped with a circuit breaker so a failing sink cannot stall the queue listener:

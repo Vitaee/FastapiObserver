@@ -5,7 +5,14 @@ import queue
 
 import pytest
 
-from fastapiobserver.logging import LogQueueTelemetry, OverflowPolicyQueueHandler
+from fastapiobserver import ObservabilitySettings
+from fastapiobserver.logging import (
+    LogQueueTelemetry,
+    OverflowPolicyQueueHandler,
+    flush_logging,
+    state,
+)
+from tests.helpers import capture_logs
 
 
 @pytest.mark.parametrize(
@@ -43,6 +50,54 @@ def test_overflow_policy_decides_which_record_a_full_queue_keeps(
         assert getattr(snapshot, name) == counts.get(name, 0), name
     if "block_timeout_total" in counts:
         assert snapshot.block_timeout_total == counts["block_timeout_total"]
+
+
+def test_dropped_records_are_reported_once_a_minute_and_when_logs_are_flushed() -> None:
+    collector = capture_logs()
+    listener = state._QUEUE_LISTENER
+    assert listener is not None
+
+    def reported() -> list[int]:
+        return [
+            line["event"]["dropped"]
+            for line in collector.payloads
+            if line["message"] == "log_queue.dropped"
+        ]
+
+    def drop(records: int) -> None:
+        for _ in range(records):
+            listener.queue_handler.telemetry.record_drop_oldest()
+        logging.getLogger("tests").info("the next line that is written")
+        listener.queue.join()
+
+    drop(3)
+    assert reported() == [3]
+    assert collector.payloads[-1]["event"] == {
+        "dropped": 3, "queue_capacity": 10_000, "overflow_policy": "drop_oldest",
+    }
+    drop(2)
+    assert reported() == [3]
+    listener._next_drop_warning = 0.0  # a minute later
+    drop(1)
+    assert reported() == [3, 3]
+    drop(4)
+    flush_logging()  # as when the app stops
+    flush_logging()
+    assert reported() == [3, 3, 4]
+
+
+@pytest.mark.parametrize("level_on_error", [None, "DEBUG"])
+def test_dropped_records_are_not_reported_below_the_log_level(level_on_error: str | None) -> None:
+    collector = capture_logs(
+        ObservabilitySettings(log_level="ERROR", log_level_on_error=level_on_error)
+    )
+    listener = state._QUEUE_LISTENER
+    assert listener is not None
+
+    listener.queue_handler.telemetry.record_drop_oldest()
+    flush_logging()
+
+    assert collector.records == []
 
 
 def test_prepare_freezes_arguments_and_passes_other_records_through() -> None:
