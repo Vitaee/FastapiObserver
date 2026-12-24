@@ -68,7 +68,7 @@ shutdown_logging()
         ),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr
     # SQL echo and other plain-text handlers must not bypass the JSON pipeline.

@@ -194,7 +194,7 @@ histogram_quantile(0.95, sum by (le, server_address) (rate(http_client_request_d
 
 - A call that raises, such as a timeout or a refused connection, is not recorded in
   the histogram. The request line's `http.errors` counts it by category.
-- The instrumentation adds about 37 µs of CPU per call, even with tracing off
+- The instrumentation adds about 52 µs of CPU per call, even with tracing off
   ([benchmarks](benchmarks.md)).
 
 ### Baggage propagation

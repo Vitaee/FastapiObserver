@@ -4,6 +4,44 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Finished requests are freed at once. In 2.6.1 they stayed in memory until the next garbage collection, together with what the app kept on `request.state`. With 1 MB uploads there, a server used about 870 MB more, and 100 MB without the library.
+- Logging a database model no longer uses your app's session from another thread. After a commit, a model has to load its columns again for its `repr()`, and the log thread did that while the request went on. In a test with SQLite, some requests failed because of that. `event`, `user_context`, other `extra` fields that an output reads, and the text of an exception are now turned into plain values when you log them. Enrichers and `sanitize_payload` therefore get dicts, lists and text instead of your objects.
+- A `requests` response with `stream=True` is freed once it is read or closed. With `instrument_requests_session()`, each one stayed in memory until the next garbage collection: 20 downloads of 5 MB took 100 MB instead of 10.
+- A line also holds the values that a `Counter`, `defaultdict`, set, deque or object of your own had when it was logged. Only dicts and lists did.
+- With OTLP logs on, a value whose `str()` fails no longer loses the line, and five of them no longer stop the export for 30 seconds. UUIDs, dates, decimals, numbers over 64 bits and broken Unicode in `event` are exported without a warning from OpenTelemetry for each.
+- `OTEL_SDK_DISABLED=true` in an app that turns on `otlp` logs in code dropped every line. They now go to stdout.
+- A request that is cancelled or fails after a timeout middleware has answered gets its log line and metrics, with the `504` that the client got.
+- A stream that fails before its first chunk behind `GZipMiddleware` is logged and counted as the 500 that the client got, not as the 200 that never left.
+- An empty `StreamingResponse` behind a `BaseHTTPMiddleware` added later is no longer logged as `request.client_disconnected`.
+- If a middleware cancels a slow request and tries again, or runs two attempts at once, each is logged and counted as what became of it. The cancelled one got the `200` of the other, and the client got its request ID.
+- An endpoint that waits for the client to leave after a timeout middleware has answered is logged as `request.server_error` with the `504`, not as `request.client_disconnected`. `response_completed` is `true` if the client got the whole `504`.
+- An endpoint that calls its own app, as with `httpx.ASGITransport`, keeps its request ID, user and query count afterwards, and the calls that the inner request makes with the same client are counted.
+- `response.elapsed` works again on streamed `httpx2` responses.
+- On Python 3.11, children started by `multiprocessing` that set up logging themselves, or whose modules do, no longer lose their lines. A child that an `atexit` handler forks can log from all its threads.
+- With `OBS_REDACTION_MODE=hash`, the body of an OTLP log has the same hashes as its attributes and the lines on stdout. It had a hash of the hash.
+- `atexit` handlers that your app registered before the setup can log. Their lines were lost, or printed unmasked for warnings.
+- With `OBS_LOG_QUEUE_OVERFLOW_POLICY=block` and a full queue, something that logs on the log thread, such as an enricher that fails, no longer makes that thread wait for itself.
+- `db_engine` no longer ends the tracing of other engines that your app or `opentelemetry-instrument` set up.
+- `OTelSettings`, `OTelLogsSettings` and `OTelMetricsSettings` in code read `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_TRACES_SAMPLER_ARG` and `OTEL_METRIC_EXPORT_INTERVAL` for what they leave open.
+- Blank `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`, `OTEL_PYTHON_EXCLUDED_URLS` and `PROMETHEUS_MULTIPROC_DIR` count as unset. A blank folder made `prometheus_client` write its files to the working directory, and still does if your app imports `prometheus_client` before this library.
+- An `event` that isn't a dict is written as `{"value": ...}`, and `stack_info=True` adds a `stack_info` field. Both were left out without a word.
+- A long list or object as a message argument no longer gets past the 32 KiB limit for messages.
+- `OBS_REDACTED_FIELDS=name` or `id` no longer masks the library's own `app_name` or `request_id`. Their exact names still do.
+- The example alert rules also fire on the first event of a route. A new series starts at 1, which `increase()` doesn't count.
+
+### Security
+- With Uvicorn, a request could get the user of another one. After a request with a body over 64 KB, later requests on the same connection started with its `user_context` and trace ID, and behind a proxy those can be someone else's. Unless they set a user of their own, they were logged with the first one's, and `get_user_context()` returned it. Every version before this one is affected. Uvicorn now reads on outside the request, so an ASGI wrapper around the app that logs in its own `receive()`, or in `send()` for the last part of a response, no longer has the request ID there. The same goes for middleware added after a `RequestLoggingMiddleware` that you add yourself, and for an outer app's middleware and metric hooks if a mounted app has an installation of its own.
+- Fields that a class leaves out of a `__repr__` or `__str__` of its own, or that `@dataclass(repr=False)` hides, stay out of the log. 2.6.1 wrote them. Such an object is logged as the fields that its text shows, masked by name, or as `{}` if it shows none.
+- Objects that all refer to each other could fill the log. A line now holds at most 50,000 objects.
+- Headers logged as pairs, such as `request.headers.items()` or a whole ASGI `scope`, are masked by name like `request.headers`.
+- If your own `sanitize_payload` fails, the message it was meant to clean is withheld. It was written as it was.
+- `OBS_EVENT_KEY_ALLOWLIST` also covers an `event` that isn't a dict in OTLP attributes.
+
+### Changed
+- A request costs about 88 µs of CPU with the default settings, measured on an Apple M1. On the same machine it was 81 µs with 2.6.1 and 63 µs with 2.4.0. The figures in the README and on the benchmarks page were still those of 2.4.0 from an earlier measurement, and are corrected.
+- `pydantic-settings` 2.13.0 is the oldest supported version. With 2.10.1, an environment variable overrode the value given in code.
+
 ## [2.6.1] - 2026-12-24
 
 ### Fixed

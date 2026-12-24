@@ -12,7 +12,7 @@ from typing import Literal, cast
 
 from ..config import ObservabilitySettings
 from ..security import SecurityPolicy
-from ..sinks import build_sink_handlers
+from ..sinks import build_sink_handlers, get_registered_sinks
 from .circuit_breaker import SinkCircuitBreakerHandler
 from .filters import PluginLogFilter, RequestIdFilter, TraceContextFilter
 from .formatter import StructuredJsonFormatter
@@ -41,7 +41,7 @@ def get_managed_output_handlers() -> list[logging.Handler]:
 def shutdown_logging() -> None:
     """Flush and stop managed logging components.
 
-    Safe to call multiple times. Used by FastAPI shutdown hooks and ``atexit``.
+    Safe to call multiple times.
     """
     import fastapiobserver.logging.state as state
 
@@ -59,7 +59,7 @@ def flush_logging(timeout_seconds: float = 5.0) -> bool:
     """Wait until queued records are written, then flush the outputs.
 
     Logging keeps running, for other apps in the process and for this one if it
-    starts again. ``atexit`` stops it when the process exits.
+    starts again.
     Returns false on a deadline or output flush failure. Sink I/O stays on the
     listener thread, so a blocked flush does not extend the caller's deadline.
     """
@@ -209,6 +209,8 @@ def setup_logging(
             block_timeout_seconds=settings.log_queue_block_timeout_seconds,
             telemetry=_LOG_QUEUE_TELEMETRY,
         )
+        # OTLP, custom sinks and handlers may read any attribute of a record.
+        queue_handler.keep_everything = bool(extra_handlers or get_registered_sinks())
         _configure_queue_handler(queue_handler)
         level = logging.getLevelName(settings.log_level)
         lowest_level = level
@@ -227,7 +229,8 @@ def setup_logging(
         listener.start()
         state._QUEUE_LISTENER = listener
         state._MANAGED_OUTPUT_HANDLERS = managed_output_handlers
-        _ensure_atexit_shutdown_hook_locked()
+        _flush_when_multiprocessing_ends_a_child()
+        _ensure_atexit_hook_locked()
         _ensure_fork_reinitialization_locked()
 
         for name in _UVICORN_LOGGERS:
@@ -280,12 +283,25 @@ def _configure_queue_handler(handler: logging.Handler) -> None:
     state._MANAGED_HANDLERS.add(handler)
 
 
-def _ensure_atexit_shutdown_hook_locked() -> None:
+def _ensure_atexit_hook_locked() -> None:
     import fastapiobserver.logging.state as state
-    if state._ATEXIT_SHUTDOWN_REGISTERED:
+    if state._ATEXIT_HOOK_REGISTERED:
         return
-    atexit.register(shutdown_logging)
-    state._ATEXIT_SHUTDOWN_REGISTERED = True
+    atexit.register(_write_directly_at_exit)
+    state._ATEXIT_HOOK_REGISTERED = True
+
+
+def _write_directly_at_exit() -> None:
+    """Write what is queued, and keep logging for the ``atexit`` handlers that follow.
+
+    What the application registered before its setup runs after this. ``logging`` closes
+    the outputs at the very end.
+    """
+    import fastapiobserver.logging.state as state
+
+    with state._LOGGING_LOCK, suppress(TimeoutError):  # an output is stuck
+        if state._QUEUE_LISTENER is not None:
+            state._QUEUE_LISTENER.write_directly()
 
 
 def _ensure_fork_reinitialization_locked() -> None:
@@ -332,19 +348,24 @@ def _replace_stuck_streams(handlers: Iterable[logging.Handler]) -> None:
                 )
 
 
-def _flush_before_multiprocessing_ends_the_child() -> None:
+def _flush_when_multiprocessing_ends_a_child() -> None:
     """A child of ``multiprocessing`` skips ``atexit`` and only runs finalizers of its own."""
     import fastapiobserver.logging.state as state
 
     util = sys.modules.get("multiprocessing.util")
-    if util is None or state._FLUSHES_BEFORE_MULTIPROCESSING_EXIT:
+    if util is None:
         return
-    # The child first clears the finalizers it inherited and then calls what is registered
-    # here. The low priority puts this after the application's finalizers, which may log.
-    util.register_after_fork(
-        state, lambda _: util.Finalize(None, flush_logging, exitpriority=-1000)
-    )
-    state._FLUSHES_BEFORE_MULTIPROCESSING_EXIT = True
+    if not state._WATCHES_MULTIPROCESSING_CHILDREN:
+        # A child may first clear its finalizers, those it inherited and those of the
+        # modules it imported so far, and then calls what is registered here.
+        util.register_after_fork(state, lambda _: _flush_when_multiprocessing_ends_a_child())
+        state._WATCHES_MULTIPROCESSING_CHILDREN = True
+    if sys.modules["multiprocessing.process"].parent_process() is None:
+        return
+    flush = state._MULTIPROCESSING_FLUSH
+    if flush is None or not flush.still_active():
+        # The low priority puts this after the application's finalizers, which may log.
+        state._MULTIPROCESSING_FLUSH = util.Finalize(None, flush_logging, exitpriority=-1000)
 
 
 def _restart_queue_listener_in_child() -> None:
@@ -373,6 +394,9 @@ def _restart_queue_listener_in_child() -> None:
         _LOG_QUEUE_TELEMETRY._lock = threading.RLock()
         for breaker in state._SINK_CIRCUIT_BREAKERS:
             breaker._lock = threading.Lock()
+        # Taken for the fork, by a thread that can have another ID here. If the parent was
+        # exiting, records are still written under it, see write_directly().
+        listener._writing = threading.RLock()
         queue_handler = listener.queue_handler
         old_queue = cast(queue.Queue[logging.LogRecord], queue_handler.queue)
         new_queue = ReentrantQueue(old_queue.maxsize)
@@ -387,7 +411,7 @@ def _restart_queue_listener_in_child() -> None:
         new_listener = DrainingQueueListener(queue_handler, *listener.handlers)
         state._QUEUE_LISTENER = new_listener
         new_listener.start()
-        _flush_before_multiprocessing_ends_the_child()
+        _flush_when_multiprocessing_ends_a_child()
 
 
 def _wrap_sink_handlers(

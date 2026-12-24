@@ -89,7 +89,7 @@ def test_sampled_span_can_complete_on_a_thread_without_copied_context(caplog):
 
 
 def test_another_active_http_client_does_not_suppress_the_origin_span(caplog):
-    from fastapiobserver.http_calls import _ACTIVE_CLIENT
+    from fastapiobserver.request_context import _http_client_var
 
     caplog.set_level(logging.INFO)
     sdk = provider()
@@ -99,11 +99,11 @@ def test_another_active_http_client_does_not_suppress_the_origin_span(caplog):
                 "GET", kind=SpanKind.CLIENT, attributes={"http.request.method": "GET"},
             )
             with observe_operation("other"):
-                token = _ACTIVE_CLIENT.set(object())
+                token = _http_client_var.set(object())
                 try:
                     span.end()
                 finally:
-                    _ACTIVE_CLIENT.reset(token)
+                    _http_client_var.reset(token)
         assert terminal(caplog, "origin")["http"]["count"] == 1
         assert "http" not in terminal(caplog, "other")
     finally:
@@ -111,20 +111,20 @@ def test_another_active_http_client_does_not_suppress_the_origin_span(caplog):
 
 
 def test_native_http_deduplication_retains_start_context_when_span_ends_elsewhere(caplog):
-    from fastapiobserver.http_calls import _ACTIVE_CLIENT
+    from fastapiobserver.request_context import _http_client_var
 
     caplog.set_level(logging.INFO)
     sdk = provider()
     try:
         with observe_operation("origin") as operation:
-            token = _ACTIVE_CLIENT.set(object())
+            token = _http_client_var.set(object())
             try:
                 span = sdk.get_tracer("custom.client").start_span(
                     "GET", kind=SpanKind.CLIENT, attributes={"http.request.method": "GET"},
                 )
                 operation.record_call("http", 0.001)
             finally:
-                _ACTIVE_CLIENT.reset(token)
+                _http_client_var.reset(token)
             with observe_operation("other"):
                 span.end()
         assert terminal(caplog, "origin")["http"]["count"] == 1

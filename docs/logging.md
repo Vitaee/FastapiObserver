@@ -104,7 +104,7 @@ OBS_LOG_LEVEL_ON_ERROR=DEBUG
 ```
 
 - If the request ends in a `5xx` or an unhandled exception, up to the last 200 held lines are flushed just before `request.failed` or `request.server_error` with the same `request_id` and `trace_id`.
-- Otherwise they are dropped without formatting or queue overhead.
+- Otherwise they are dropped. Their values were copied when they were logged, but nothing was formatted or queued.
 - A message longer than 32 KiB, held or not, is cut to that length and ends with `... [N characters cut]`.
 - A level set through the [runtime control plane](runtime-control.md) replaces `OBS_LOG_LEVEL`, and holding stays active.
 
@@ -118,7 +118,7 @@ OBS_LOG_SLOW_REQUEST_MS=1000    # Always keep requests >= 1000 ms
 ```
 
 - A request is kept or dropped as a whole, including its terminal `request.completed` line. Unsampled `INFO` requests skip terminal event dictionary construction and sanitization entirely.
-- Any request that fails (`5xx` or unhandled exception), emits `WARNING`+, or takes `OBS_LOG_SLOW_REQUEST_MS` or longer is written in full.
+- Any request that fails (`5xx` or unhandled exception) or takes `OBS_LOG_SLOW_REQUEST_MS` or longer is written in full. Lines at `WARNING` or higher are always written, but don't bring the request's other lines with them.
 - Prometheus metrics still count every request.
 - WebSocket sessions are not sampled. A session can stay open for hours, so its lines are written as they happen.
 - Decisions use OpenTelemetry's `TraceIdRatioBased` rule when a `trace_id` is present, or a hash of `request_id` otherwise, keeping whole requests aligned across services.
@@ -190,17 +190,20 @@ To see how full they are before that happens, use the [pool metrics](advanced.md
 | `app_name`, `service`, `environment`, `version` | Service identity |
 | `log_schema_version`, `library`, `library_version` | Schema and producer identity |
 | `request_id`, `trace_id`, `span_id`, `user_context` | Correlation and plugin context |
-| `event` | Structured request/diagnostic payload |
+| `event` | Structured request/diagnostic payload. An `event` that isn't a dict is written as `{"value": ...}` |
 | `error` | Structured exception payload (`type`, `message`, `stacktrace`, `fingerprint`) |
+| `stack_info` | The stack of a line logged with `stack_info=True` |
 
 Exception payloads include `error.fingerprint` (a 128-bit digest of the exception type and normalized call frames, excluding dynamic message text and line numbers) and mask URL credentials and the values that database and validation errors repeat in `error.message` and `error.stacktrace`. See [what redaction covers](security.md#what-redaction-covers). Either text loses its middle when it is longer than 32 KiB.
 
 ## Output, Queue, and Shutdown Behavior
 
-- A line holds what `event` was when you logged it, also if your code changes that dict, or a dict or list in it, afterwards. An object of your own in it is read a moment later, when the line is written.
-- A value that can't be logged doesn't cost the line. One whose `str()` fails becomes `<unprintable Order object>`, arguments that don't fit the message are left out of it with `[arguments not formatted: TypeError]`, and if an enricher or `event` itself fails, the line has `"event": {"log_format_error": "<ExceptionType>"}` instead.
+- A line holds what `event`, `user_context` and your other `extra` fields were when you logged it. They become dicts, lists, text and numbers right then, on the thread that logs, and so does an exception's text. So your code can go on changing its objects, and the log thread never uses your database session. Enrichers get these values, not your objects.
+- A database model with a `__repr__` that reads expired columns loads them again when you log it, like any other use of the model after a commit. That starts a transaction, so the session has a connection until you end it.
+- A `__str__()`, `__repr__()` or mapping of your own runs while you log. If it takes a lock that the logging code already holds, use an `RLock`, or both wait forever.
+- A value that can't be logged doesn't cost the line. One whose `str()` fails becomes `<unprintable Order object>`, arguments that don't fit the message are left out of it with `[arguments not formatted: TypeError]`, and if an enricher or `event` itself fails, the line has `"event": {"log_format_error": "<ExceptionType>"}` instead. If your own `sanitize_payload` fails on that line too, its message is withheld.
 - JSON logs go to `stdout`. `OBS_LOG_DIR` also writes them to a rotating `app.log` there, which worker processes can share, except on Windows. For OTLP, set `OBS_OTEL_LOGS_ENABLED=true` and `OBS_OTEL_LOGS_MODE` to `both`, or to `otlp` to drop the local logs.
 - Uvicorn logs route through the same queue, and duplicate `uvicorn.access` lines are suppressed automatically.
 - HTTPX's `INFO` line for each call is off, because [its URL can hold a key](security.md#what-redaction-covers). `logging.getLogger("httpx").setLevel(logging.INFO)` turns it on.
 - The bounded in-memory queue supports `drop_oldest` (default), `drop_newest`, and `block`, with per-sink circuit breakers. When it is full and drops lines, a `log_queue.dropped` warning says how many. See [bounded queue](advanced.md#bounded-queue-and-overflow-policy) and [sink circuit breaker](advanced.md#sink-circuit-breaker).
-- `flush_logging(timeout_seconds=5.0)` and `shutdown_logging()` drain queued records cleanly when the FastAPI lifespan ends or at process exit (`atexit`).
+- `flush_logging(timeout_seconds=5.0)` and `shutdown_logging()` drain queued records cleanly when the FastAPI lifespan ends. At process exit the queue is drained too, and what your own `atexit` handlers log after that is written directly. Only with `OBS_OTEL_LOGS_MODE=otlp` are such lines lost, because OpenTelemetry has stopped its export by then.

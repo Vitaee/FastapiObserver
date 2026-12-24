@@ -171,7 +171,7 @@ Since 0.142, FastAPI traces requests on its own once an OpenTelemetry provider i
 - You already send everything to Logfire, Datadog or Sentry: their own FastAPI integrations fit better.
 - Your app isn't built on FastAPI or Starlette.
 
-What it costs: with default settings, about 42 µs of CPU per request on an Apple ARM64 Mac (including writing the line on a background thread), about 26 µs when the application owns logging (`configure_logging=False`), and about +16 µs per outbound HTTP call. See the [benchmarks](https://vitaee.github.io/FastapiObserver/benchmarks/), including a comparison with wiring the same stack by hand.
+What it costs: with default settings, about 88 µs of CPU per request on an Apple M1 (including writing the line on a background thread), about 55 µs when the application owns logging (`configure_logging=False`), and about +27 µs per outbound HTTP call. See the [benchmarks](https://vitaee.github.io/FastapiObserver/benchmarks/), including a comparison with wiring the same stack by hand.
 
 ## Works with
 

@@ -20,27 +20,26 @@ def test_tier1_explicit_config_takes_priority(monkeypatch: pytest.MonkeyPatch) -
     assert "/another" in result
 
 
-def test_tier2_otel_env_vars_return_none(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tier2_otel_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "/health,/ready")
     settings = ObservabilitySettings()
     assert settings.otel_excluded_urls is None  # not explicitly set
-    result = build_excluded_urls_csv(settings)
-    assert result is None
+    assert build_excluded_urls_csv(settings) == "/health,/ready"
 
 
-def test_tier2_generic_otel_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("blank", ["", " "])
+def test_tier2_generic_otel_env_var(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
     monkeypatch.setenv("OTEL_PYTHON_EXCLUDED_URLS", "/ping")
-    monkeypatch.delenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", raising=False)
-    settings = ObservabilitySettings()
-    result = build_excluded_urls_csv(settings)
-    assert result is None
+    monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", blank)
+    assert build_excluded_urls_csv(ObservabilitySettings()) == "/ping"
 
 
-def test_tier2_empty_string_env_var_still_defers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_blank_env_vars_count_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "")
-    settings = ObservabilitySettings()
-    result = build_excluded_urls_csv(settings)
-    assert result is None
+    monkeypatch.setenv("OTEL_PYTHON_EXCLUDED_URLS", "")
+    result = build_excluded_urls_csv(ObservabilitySettings())
+    assert result is not None
+    assert parse_excluded_urls(result).url_disabled("/metrics")
 
 
 def test_tier3_package_defaults(monkeypatch: pytest.MonkeyPatch) -> None:

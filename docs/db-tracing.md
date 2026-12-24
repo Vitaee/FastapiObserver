@@ -113,6 +113,8 @@ When `db_commenter_enabled=True`, executed statements include trace correlation 
 SELECT * FROM users /*db_driver='asyncpg',traceparent='00-<trace-id>-<span-id>-01'*/
 ```
 
+OpenTelemetry has one set of options for all engines. If your app or `opentelemetry-instrument` already traces other engines, those stay traced, and get SQL comments under the same setting. Their spans then go to the global tracer provider, also if you had given them another one.
+
 For standalone instrumentation outside `install_observability()`:
 
 ```python

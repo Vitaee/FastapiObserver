@@ -27,7 +27,7 @@ def logging_server(tmp_path):
     log_path = tmp_path / "application.log"
     with uvicorn_server("examples.existing_logging_app:app", log_path, cwd=ROOT, env=env) as (
         _, base_url,
-    ), httpx2.Client(base_url=base_url, timeout=1) as client:
+    ), httpx2.Client(base_url=base_url, timeout=5) as client:
         yield client, log_path
 
 

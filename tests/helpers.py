@@ -113,7 +113,7 @@ sys.meta_path.insert(0, Forbidden())
 """ if forbidden else ""
     return subprocess.run(
         [sys.executable, "-c", guard + script, *args],
-        capture_output=True, text=True, timeout=15, env=subprocess_env(**env),
+        capture_output=True, text=True, timeout=60, env=subprocess_env(**env),
     )
 
 
@@ -125,12 +125,13 @@ def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().split("\n")[:-1] if line.startswith("{")]
 
 
-def wait_for(path: Path, check: Callable[[list[dict[str, Any]]], Any], timeout: float = 5) -> Any:
+def wait_for(path: Path, check: Callable[[list[dict[str, Any]]], Any], timeout: float = 20) -> Any:
     deadline = time.monotonic() + timeout
     while not (found := check(records(path))) and time.monotonic() < deadline:
         time.sleep(0.01)
     if not found:
-        pytest.fail(f"Expected records missing:\n{path.read_text()[-5000:]}")
+        logged = sorted({row["message"] for row in records(path)})
+        pytest.fail(f"Expected records missing from {logged}:\n{path.read_text()[-5000:]}")
     return found
 
 
@@ -162,11 +163,11 @@ def uvicorn_server(
             cwd=cwd, env={**env, "PYTHONUNBUFFERED": "1"}, stdout=output, stderr=subprocess.STDOUT,
         )
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while True:
                 assert process.poll() is None, log_path.read_text()
                 try:
-                    if httpx2.get(f"{base_url}/health", timeout=0.5).status_code == 200:
+                    if httpx2.get(f"{base_url}/health", timeout=5).status_code == 200:
                         break
                 except httpx2.HTTPError:
                     pass

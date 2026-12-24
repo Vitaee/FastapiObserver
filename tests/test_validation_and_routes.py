@@ -275,11 +275,11 @@ def test_db_connection_held_during_http_warns_and_tracks_conn_held_ms(
 
     @event.listens_for(engine, "connect")
     def _register_sleep(dbapi_conn: Any, _record: Any) -> None:
-        dbapi_conn.create_function("slow_sql", 0, lambda: (time.sleep(0.005), 1)[1])
+        dbapi_conn.create_function("slow_sql", 0, lambda: (time.sleep(0.05), 1)[1])
 
     def _mock_http(req: httpx.Request) -> httpx.Response:
         if "slow-http" in str(req.url):
-            time.sleep(0.05)  # far over ten times the query, on a busy machine too
+            time.sleep(0.3)  # far over ten times the query, on a busy machine too
         return httpx.Response(200, json={"ok": True})
 
     http_client = httpx.Client(transport=httpx.MockTransport(_mock_http), timeout=2.0)
@@ -288,7 +288,7 @@ def test_db_connection_held_during_http_warns_and_tracks_conn_held_ms(
 
     @app.get("/query-dominant/{item_id}")
     def query_dominant_endpoint(item_id: int) -> dict[str, int]:
-        # Connection held ~5.1ms, query takes ~5.0ms (< 10x ratio) -> no warning
+        # Connection held ~51ms, query takes ~50ms (< 10x ratio) -> no warning
         with engine.connect() as conn:
             conn.execute(text("SELECT slow_sql()"))
             http_client.get(f"https://api.example.test/v1/orders/{item_id}")

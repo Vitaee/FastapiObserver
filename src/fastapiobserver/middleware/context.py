@@ -10,11 +10,6 @@ from starlette.types import Scope
 from ..config import ObservabilitySettings
 from ..request_context import (
     RequestState,
-    clear_request_id,
-    clear_span_id,
-    clear_trace_id,
-    clear_user_context,
-    get_request_state,
     set_request_id,
     set_request_state,
     set_span_id,
@@ -80,15 +75,5 @@ class _RequestContextManager:
             if span_id:
                 set_span_id(span_id)
         return request_id, state
-
-    def cleanup(self, state: RequestState | None = None) -> None:
-        state = state if state is not None else get_request_state()
-        if state is not None and not state.closed:
-            state.close()
-        set_request_state(None)
-        clear_request_id()
-        clear_trace_id()
-        clear_span_id()
-        clear_user_context()
 
 __all__ = ["_RequestContextManager", "_parse_traceparent", "_resolve_request_id"]

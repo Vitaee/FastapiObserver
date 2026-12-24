@@ -236,7 +236,7 @@ async def db_during_http() -> dict:
     """Intentional bug: keep a DB connection checked out across an outbound HTTP call."""
     with engine.connect() as connection:
         connection.execute(text("SELECT 1"))
-        await app.state.http_client.get(f"{TARGET_B}/slow", params={"seconds": 0.2})
+        await app.state.http_client.get(f"{TARGET_B}/slow", params={"seconds": 1})
     return {"held_during_http": True}
 
 

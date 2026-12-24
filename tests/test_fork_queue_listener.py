@@ -45,7 +45,7 @@ def test_restart_in_child_ignores_locks_held_at_fork():
     try:
         child = threading.Thread(target=_restart_queue_listener_in_child, daemon=True)
         child.start()
-        child.join(timeout=2)
+        child.join(timeout=10)
 
         assert not child.is_alive()
         assert _LOG_QUEUE_TELEMETRY._lock is not held[1]

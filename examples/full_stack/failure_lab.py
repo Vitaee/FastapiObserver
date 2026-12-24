@@ -29,7 +29,7 @@ def blocked_loop(get: Request) -> None:
 def exhausted_pool(get: Request) -> None:
     with ThreadPoolExecutor(max_workers=1) as workers:
         held = workers.submit(get, "/lab/db-pool?seconds=2")
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             metrics = get("/metrics")
             if any(
@@ -166,7 +166,7 @@ def _local_demo_server() -> Iterator[tuple[str, Path]]:
                 stderr=stderr_file,
             )
             try:
-                deadline = time.monotonic() + 10.0
+                deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
                         stderr_text = err_path.read_text(encoding="utf-8", errors="replace")
@@ -176,7 +176,7 @@ def _local_demo_server() -> Iterator[tuple[str, Path]]:
                             f'sqlalchemy httpx2`).\n{stderr_text}'
                         )
                     try:
-                        with urlopen(f"{base_url}/health", timeout=1) as response:
+                        with urlopen(f"{base_url}/health", timeout=5) as response:
                             if response.status == 200:
                                 break
                     except (OSError, URLError):

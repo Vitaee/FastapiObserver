@@ -6,8 +6,8 @@ import inspect
 import logging
 import sys
 import threading
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, wraps
 from types import ModuleType
@@ -15,11 +15,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .core.recording import CallHandle
-from .request_context import RequestState, get_request_state
+from .request_context import RequestState, _http_client_var, get_request_state
 from .utils import collapse_dynamic_segments, normalize_path
 
 _LOGGER = logging.getLogger("fastapiobserver.http_calls")
-_ACTIVE_CLIENT: ContextVar[object | None] = ContextVar("observed_http_client", default=None)
 _COUNTER = "_fastapiobserver_http_calls"
 _GLOBAL_SENDS: dict[type[Any], tuple[str, Callable[..., Any], Callable[..., Any]]] = {}
 _MAX_WARNED_TIMEOUTS = 256
@@ -153,7 +152,7 @@ def is_counted_http_span(state: RequestState, span_id: int | None) -> bool:
 
 def mark_native_http_span(state: RequestState, span_id: int) -> None:
     """Capture native ownership at span start, before its context can change."""
-    if _ACTIVE_CLIENT.get() is not None:
+    if _http_client_var.get() is not None:
         state.mark_http_span(span_id)
 
 
@@ -172,6 +171,10 @@ def _stream_types(library: ModuleType) -> tuple[type[Any], type[Any]]:
     class SyncStream(library.SyncByteStream):  # type: ignore[misc, name-defined]
         def __init__(self, stream: Any, call: _Call) -> None:
             self.stream, self.call = stream, call
+
+        @property
+        def elapsed(self) -> Any:  # httpx2 reads it from the stream
+            return getattr(self.stream, "elapsed", None)
 
         def __iter__(self) -> Iterator[bytes]:
             try:
@@ -193,6 +196,10 @@ def _stream_types(library: ModuleType) -> tuple[type[Any], type[Any]]:
     class AsyncStream(library.AsyncByteStream):  # type: ignore[misc, name-defined]
         def __init__(self, stream: Any, call: _Call) -> None:
             self.stream, self.call = stream, call
+
+        @property
+        def elapsed(self) -> Any:  # httpx2 reads it from the stream
+            return getattr(self.stream, "elapsed", None)
 
         async def __aiter__(self) -> AsyncIterator[bytes]:
             try:
@@ -232,26 +239,40 @@ def _watch_response(response: Any, call: _Call, *, asynchronous: bool) -> None:
         return
     iterate, close = response.iter_content, response.close
 
-    @wraps(iterate)
-    def iter_content(*args: Any, **kwargs: Any) -> Iterator[bytes]:
+    def finish(error: BaseException | None = None) -> None:
+        call.finish(error)
+        # They refer back to the response, which would keep it and its body in memory until
+        # the garbage collector finds the cycle.
+        for name, watched in ours.items():
+            if vars(response).get(name) is watched():  # not one the application put there
+                vars(response).pop(name, None)
+
+    def watch(chunks: Iterator[bytes]) -> Iterator[bytes]:
         try:
-            yield from iterate(*args, **kwargs)
+            yield from chunks
         except GeneratorExit:
             raise
         except BaseException as exc:
-            call.finish(exc)
+            finish(exc)
             raise
-        call.finish()
+        finish()
+
+    @wraps(iterate)
+    def iter_content(*args: Any, **kwargs: Any) -> Iterator[bytes]:
+        return watch(iterate(*args, **kwargs))
 
     @wraps(close)
     def close_response() -> None:
         try:
             close()
         except BaseException as exc:
-            call.finish(exc)
+            finish(exc)
             raise
-        call.finish()
+        finish()
 
+    ours: dict[str, Callable[[], Any]] = {
+        "iter_content": weakref.ref(iter_content), "close": weakref.ref(close_response)
+    }
     response.iter_content, response.close = iter_content, close_response
 
 
@@ -265,7 +286,7 @@ def _wrap_send(
         owner = client if client is not None else args[0]
         request = kwargs["request"] if "request" in kwargs else args[int(client is None)]
         forward(request.headers)
-        if _ACTIVE_CLIENT.get() is owner:
+        if _http_client_var.get() is owner:
             return owner, None
         host, target, label = _http_target(request)
         if library.__name__ == "requests":
@@ -299,7 +320,7 @@ def _wrap_send(
         owner, call = begin(args, kwargs)
         if call is None:
             return original(*args, **kwargs)
-        token = _ACTIVE_CLIENT.set(owner)
+        token = _http_client_var.set(owner)
         try:
             response = original(*args, **kwargs)
             _watch_response(response, call, asynchronous=False)
@@ -308,14 +329,14 @@ def _wrap_send(
             call.finish(exc)
             raise
         finally:
-            _ACTIVE_CLIENT.reset(token)
+            _http_client_var.reset(token)
 
     @wraps(original)
     async def async_send(*args: Any, **kwargs: Any) -> Any:
         owner, call = begin(args, kwargs)
         if call is None:
             return await original(*args, **kwargs)
-        token = _ACTIVE_CLIENT.set(owner)
+        token = _http_client_var.set(owner)
         try:
             response = await original(*args, **kwargs)
             _watch_response(response, call, asynchronous=True)
@@ -324,7 +345,7 @@ def _wrap_send(
             call.finish(exc)
             raise
         finally:
-            _ACTIVE_CLIENT.reset(token)
+            _http_client_var.reset(token)
 
     wrapper = async_send if inspect.iscoroutinefunction(original) else send
     setattr(wrapper, _COUNTER, True)

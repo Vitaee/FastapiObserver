@@ -72,7 +72,7 @@ def verify(args: argparse.Namespace) -> None:
     call("slow", "/lab/downstream?seconds=0.2&calls=2", 200, count=2)
     call(
         "timeout",
-        "/lab/downstream?seconds=0.2&timeout=0.02",
+        "/lab/downstream?seconds=3&timeout=0.5",
         504,
         count=1,
         errors={"read_timeout": 1},
@@ -87,7 +87,7 @@ def verify(args: argparse.Namespace) -> None:
     broken_id = f"{prefix}-broken-stream"
     try:
         fetch(
-            "http://localhost:8000/lab/downstream-stream?seconds=0.2&timeout=0.02",
+            "http://localhost:8000/lab/downstream-stream?seconds=3&timeout=0.5",
             request_id=broken_id,
         )
     except IncompleteRead:

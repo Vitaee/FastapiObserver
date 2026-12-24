@@ -9,9 +9,11 @@ from typing import Any, Callable
 from fastapi import FastAPI
 
 from ..config import ObservabilitySettings
-from ..logging.formatter import _build_structured_error
+from ..logging.formatter import StructuredJsonFormatter
+from ..logging.queueing import STANDARD_RECORD_ATTRS
+from ..logging.snapshot import snapshot_error
 from ..security import SecurityPolicy, sanitize_record
-from ..utils import endpoint_for_log
+from ..utils import endpoint_for_log, safe_str
 from .lifecycle import flush_on_app_shutdown
 from .resource import (
     build_otlp_exporter,
@@ -23,8 +25,6 @@ from .settings import OTelLogsSettings, OTelSettings
 
 _LOGGER = logging.getLogger("fastapiobserver.otel")
 _OTLP_LOG_PROCESSOR_KEYS_ATTR = "_fastapiobserver_otlp_log_processor_keys"
-_STANDARD_LOG_RECORD_ATTRS = frozenset(logging.makeLogRecord({}).__dict__)
-_EXCEPTION_FORMATTER = logging.Formatter()
 
 
 class _SanitizingOTLPLogHandler(logging.Handler):
@@ -59,17 +59,25 @@ class _SanitizingOTLPLogHandler(logging.Handler):
                 return
             sanitized_record = logging.makeLogRecord(record.__dict__.copy())
             span_context = sanitized_record.__dict__.pop("_otel_span_context", None)
+            # Formatted here rather than by the delegate, so the body keeps its `error` once
+            # exc_info is taken off below. And from the values as they were logged, if the
+            # formatter redacts them in the same way: a hash would be hashed again.
+            body = None
+            if self.formatter is not None and self._redacts_alike(self.formatter):
+                body = self.formatter.format(sanitized_record)
+            error = sanitized_record.__dict__.pop("_error", None)
             _sanitize_record_custom_attributes(
                 sanitized_record,
                 self._security_policy,
             )
-            if self.formatter is not None:
-                # Formatted here rather than by the delegate, so the body keeps
-                # its `error` once exc_info is taken off below.
-                sanitized_record.msg = self.formatter.format(sanitized_record)
-                sanitized_record.args = None
+            if body is None and self.formatter is not None:
+                body = self.formatter.format(sanitized_record)
+            if body is not None:
+                sanitized_record.msg, sanitized_record.args = body, None
             if sanitized_record.exc_info:
-                _move_exception_to_attributes(sanitized_record)
+                _move_exception_to_attributes(sanitized_record, error)
+            for name in sanitized_record.__dict__.keys() - STANDARD_RECORD_ATTRS:
+                sanitized_record.__dict__[name] = _for_otlp(sanitized_record.__dict__[name])
             # Records are exported on the queue's listener thread, where no span
             # is current, so OpenTelemetry would give them no trace. Make the
             # span the record was created in current while it's exported.
@@ -84,6 +92,14 @@ class _SanitizingOTLPLogHandler(logging.Handler):
                 self._otel_context.detach(token)
         except Exception:
             self.handleError(record)
+
+    def _redacts_alike(self, formatter: logging.Formatter) -> bool:
+        """Whether *formatter* redacts what it writes just as the attributes are redacted here."""
+        return (
+            type(formatter) is StructuredJsonFormatter
+            and formatter._sanitize_payload is sanitize_record
+            and formatter.security_policy == self._security_policy
+        )
 
     def flush(self) -> None:
         self._delegate.flush()
@@ -235,7 +251,7 @@ def _sanitize_record_custom_attributes(
     custom_attributes = {
         key: value
         for key, value in record.__dict__.items()
-        if key not in _STANDARD_LOG_RECORD_ATTRS
+        if key not in STANDARD_RECORD_ATTRS
     }
     if not custom_attributes:
         return
@@ -247,12 +263,31 @@ def _sanitize_record_custom_attributes(
         record.__dict__[key] = value
 
 
-def _move_exception_to_attributes(record: logging.LogRecord) -> None:
+def _for_otlp(value: Any) -> Any:
+    """*value* in the types that OTLP has: numbers of 64 bits and text in UTF-8.
+
+    The exporter would leave out the whole attribute for one value inside that doesn't
+    fit, and log a traceback.
+    """
+    if isinstance(value, dict):
+        return {_for_otlp(key): _for_otlp(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_for_otlp(item) for item in value]
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode()
+    if isinstance(value, int) and not -(2**63) <= value < 2**63:
+        return safe_str(value)
+    return value if isinstance(value, (int, float, bytes, type(None))) else safe_str(value)
+
+
+def _move_exception_to_attributes(
+    record: logging.LogRecord, error: dict[str, str] | None
+) -> None:
     """Replace ``exc_info`` with OpenTelemetry's ``exception.*`` attributes, as
     the JSON line's ``error`` has them: from ``exc_info``, the delegate would
     export the exception's text with any URL credentials in it."""
-    error = _build_structured_error(record, _EXCEPTION_FORMATTER)
+    error = error or snapshot_error(record.exc_info)
     for key in ("type", "message", "stacktrace"):
-        if error[key]:
+        if error.get(key):
             record.__dict__[f"exception.{key}"] = error[key]
     record.exc_info = None

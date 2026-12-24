@@ -4,8 +4,10 @@ import json
 import logging
 import logging.config
 import sys
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -289,6 +291,39 @@ def _logged_event_value(value: object) -> object:
 )
 def test_values_that_json_does_not_have_are_still_written(value: object, logged: object) -> None:
     assert _logged_event_value(value) == logged
+
+
+@pytest.mark.parametrize(
+    ("event", "logged"),
+    [("paid", {"value": "paid"}), ([1, 2], {"value": [1, 2]}), (Counter(a=1), {"a": 1})],
+)
+def test_an_event_that_is_not_a_dict_is_still_written(event: object, logged: object) -> None:
+    collector = capture_logs()
+    logging.getLogger("tests").info("order", extra={"event": event}, stack_info=True)
+    assert flush_logging()
+
+    [line] = collector.payloads
+    assert line["event"] == logged
+    assert "test_an_event_that_is_not_a_dict_is_still_written" in line["stack_info"]
+
+
+def test_what_a_failing_sanitizer_would_have_removed_is_not_written() -> None:
+    def sanitize_payload(payload: dict[str, Any], policy: SecurityPolicy) -> dict[str, Any]:
+        payload["message"] = payload["message"].replace("4111111111111111", "<card>")
+        payload["user_context"]["id"]  # fails for a line outside a request
+        return payload
+
+    formatter = StructuredJsonFormatter(
+        ObservabilitySettings(), sanitize_payload=sanitize_payload
+    )
+    record = logging.makeLogRecord({"msg": "card 4111111111111111 refused"})
+    record.event = {"note": "4111111111111111"}
+
+    line = json.loads(formatter.format(record))
+
+    assert "4111" not in str(line)
+    assert line["message"] == "<withheld: sanitize_payload failed>"
+    assert line["event"] == {"log_format_error": "KeyError"}
 
 
 class Unprintable(Exception):

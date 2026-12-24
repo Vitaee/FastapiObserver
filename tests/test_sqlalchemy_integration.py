@@ -1,7 +1,9 @@
 """Actual optional instrumentor and SQLite operations; also run from the wheel."""
 
 import asyncio
+import gc
 import importlib.metadata
+import weakref
 from hashlib import sha256
 from pathlib import Path
 
@@ -10,9 +12,33 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fastapiobserver import ObservabilitySettings, OTelSettings, install_observability
-from fastapiobserver.db_tracing import uninstrument_sqlalchemy
+from fastapiobserver.db_tracing import instrument_sqlalchemy, uninstrument_sqlalchemy
 from fastapiobserver.logging import shutdown_logging
 from tests.helpers import capture_logs
+
+
+def test_engines_that_the_application_instrumented_itself_stay_traced(span_exporter):
+    instrumentation = pytest.importorskip("opentelemetry.instrumentation.sqlalchemy")
+    import sqlalchemy
+    from opentelemetry import trace
+
+    uninstrument_sqlalchemy()
+    instrumentation.SQLAlchemyInstrumentor().instrument()
+    try:
+        orders, reports = [sqlalchemy.create_engine("sqlite://") for _ in range(2)]
+        install_observability(
+            FastAPI(), otel_settings=OTelSettings(enabled=True), metrics_enabled=False,
+            db_engine=orders,
+        )
+        for engine in (orders, reports):
+            with engine.connect() as connection:
+                connection.execute(sqlalchemy.text("select 1"))
+        trace.get_tracer_provider().force_flush()
+        names = [span.name for span in span_exporter.get_finished_spans()]
+        assert sum(name.startswith("select") for name in names) == 2
+    finally:
+        uninstrument_sqlalchemy()
+        shutdown_logging()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -128,6 +154,21 @@ def test_repeated_and_slow_statements_are_recognized_under_their_trace_comments(
     assert [p["message"] for p in collector.payloads if p["level"] == "WARNING"] == [
         "db.n_plus_one", "db.slow_query",
     ]
+
+
+def test_an_instrumented_engine_is_freed_once_the_application_drops_it():
+    sa = pytest.importorskip("sqlalchemy")
+    pytest.importorskip("opentelemetry.instrumentation.sqlalchemy")
+    try:
+        engine = sa.create_engine("sqlite://")
+        instrument_sqlalchemy(engine)
+        freed = weakref.ref(engine)
+        del engine
+        gc.collect()
+        assert freed() is None
+        instrument_sqlalchemy(sa.create_engine("sqlite://"))
+    finally:
+        uninstrument_sqlalchemy()
 
 
 def test_installed_distribution_includes_types_when_running_from_wheel():

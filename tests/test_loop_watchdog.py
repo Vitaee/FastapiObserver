@@ -17,7 +17,7 @@ from tests.helpers import capture_logs
 
 
 def _block_the_loop() -> None:
-    time.sleep(0.25)
+    time.sleep(0.6)
 
 
 def _add_blocking_route(app: FastAPI) -> None:
@@ -28,7 +28,7 @@ def _add_blocking_route(app: FastAPI) -> None:
 
 
 def _loop_blocked_records(app: FastAPI, *paths: str) -> list[logging.LogRecord]:
-    settings = ObservabilitySettings(loop_block_threshold_ms=100)
+    settings = ObservabilitySettings(loop_block_threshold_ms=300)
     install_observability(app, settings, metrics_enabled=False)
     collector = capture_logs(settings)
     with TestClient(app) as client:  # the watchdog runs during the lifespan
@@ -48,12 +48,12 @@ def test_blocking_call_in_async_endpoint_is_logged_with_its_stack(
 
     @app.get("/awaiting")
     async def awaiting() -> dict[str, str]:
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.6)
         return {}
 
     [record] = _loop_blocked_records(app, "/awaiting", "/blocking")
     assert record.levelno == logging.WARNING
-    assert record.event["blocked_ms"] >= 100  # type: ignore[attr-defined]
+    assert record.event["blocked_ms"] >= 300  # type: ignore[attr-defined]
     assert "_block_the_loop" in record.event["stack"]  # type: ignore[attr-defined]
     assert reported == [("event_loop.blocked", (), 1)]  # what the metrics backends count
 

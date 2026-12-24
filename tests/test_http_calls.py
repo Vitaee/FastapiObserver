@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
+import io
 import logging
+import weakref
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import httpx2
 import pytest
 
 from fastapiobserver import (
@@ -19,7 +23,7 @@ from fastapiobserver.propagation import (
     uninstrument_httpx_client,
     uninstrument_requests_session,
 )
-from fastapiobserver.request_context import get_request_state
+from fastapiobserver.request_context import RequestState, get_request_state, set_request_state
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +45,37 @@ def _call(app, caplog, *, traced=False, sampling_ratio=1.0):
     assert response.status_code == 200
     [record] = [r for r in caplog.records if r.message == "request.completed"]
     return record.event
+
+
+@pytest.mark.parametrize("library", ["httpx", "httpx2"])
+def test_a_streamed_response_still_knows_how_long_it_took(library):
+    http = pytest.importorskip(library)
+    app = FastAPI()
+
+    async def chunks():
+        yield b"a"
+
+    @app.get("/sync")
+    def sync_call() -> float:
+        transport = http.MockTransport(lambda _: http.Response(200, content=iter([b"a"])))
+        with http.Client(transport=transport) as client:
+            instrument_httpx_client(client)
+            with client.stream("GET", "https://downstream.test/") as response:
+                response.read()
+        return response.elapsed.total_seconds()
+
+    @app.get("/async")
+    async def async_call() -> float:
+        transport = http.MockTransport(lambda _: http.Response(200, content=chunks()))
+        async with http.AsyncClient(transport=transport) as client:
+            instrument_httpx_client(client)
+            async with client.stream("GET", "https://downstream.test/") as response:
+                await response.aread()
+        return response.elapsed.total_seconds()
+
+    install_observability(app, metrics_enabled=False)
+    for path in ("/sync", "/async"):
+        assert TestClient(app).get(path).json() > 0
 
 
 @pytest.mark.parametrize("library", ["httpx", "httpx2"])
@@ -236,8 +271,6 @@ def test_manually_traced_call_counts_once(caplog, span_exporter):
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_requests_streams_count_consumption_and_read_timeouts(fail, caplog):
-    import io
-
     requests = pytest.importorskip("requests")
     urllib3 = pytest.importorskip("urllib3")
     app = FastAPI()
@@ -276,6 +309,109 @@ def test_requests_streams_count_consumption_and_read_timeouts(fail, caplog):
         event = _call(app, caplog)
     assert event["http"]["count"] == 1
     assert event["http"].get("errors", {}) == ({"read_timeout": 1} if fail else {})
+
+
+def test_a_requests_stream_is_freed_without_the_garbage_collector():
+    requests = pytest.importorskip("requests")
+    urllib3 = pytest.importorskip("urllib3")
+
+    class Adapter(requests.adapters.BaseAdapter):
+        def send(self, request, **kwargs):
+            response = requests.Response()
+            response.request, response.status_code = request, 200
+            response.raw = urllib3.response.HTTPResponse(
+                io.BytesIO(b"a large file"), preload_content=False
+            )
+            return response
+
+        def close(self):
+            pass
+
+    instrument_requests_session()
+    set_request_state(RequestState(scope={}))
+    gc.collect()
+    gc.disable()
+    try:
+        with requests.Session() as session:
+            session.mount("https://", Adapter())
+            read, closed = [
+                session.get("https://downstream.test/", stream=True) for _ in range(2)
+            ]
+        with pytest.raises(TypeError):
+            read.iter_content("1024")  # at once, as without the library
+        assert b"".join(read.iter_content(4)) == b"a large file"
+        closed.close()
+        freed = [weakref.ref(read), weakref.ref(closed)]
+        del read, closed
+        assert [response() for response in freed] == [None, None]
+    finally:
+        gc.enable()
+        set_request_state(None)
+
+
+def test_a_streamed_response_keeps_what_the_app_put_on_it():
+    requests = pytest.importorskip("requests")
+    urllib3 = pytest.importorskip("urllib3")
+
+    class Adapter(requests.adapters.BaseAdapter):
+        def send(self, request, **kwargs):
+            response = requests.Response()
+            response.request, response.status_code = request, 200
+            response.raw = urllib3.response.HTTPResponse(io.BytesIO(b"file"), preload_content=False)
+            return response
+
+        def close(self):
+            pass
+
+    instrument_requests_session()
+    set_request_state(state := RequestState(scope={}))
+    closed = []
+    try:
+        with requests.Session() as session:
+            session.mount("https://", Adapter())
+            with session.get("https://downstream.test/", stream=True) as response:
+                close = response.close
+                response.close = lambda: (closed.append(True), close())
+                assert response.content == b"file"  # read to its end before it is closed
+    finally:
+        set_request_state(None)
+    assert closed == [True]
+    assert state.calls["http"][0] == 1
+
+
+def test_calls_of_an_endpoint_that_was_called_with_the_same_client_are_counted(caplog):
+    app = FastAPI()
+    install_observability(app, ObservabilitySettings(), metrics_enabled=False)
+    instrument_httpx_client()
+
+    async def main() -> None:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://app") as client:
+
+            @app.get("/outer")
+            async def outer():
+                await client.get("/inner")
+
+            @app.get("/inner")
+            async def inner():
+                await client.get("/leaf")
+                await client.get("/leaf")
+
+            @app.get("/leaf")
+            async def leaf():
+                pass
+
+            await client.get("/outer")
+
+    with caplog.at_level(logging.INFO, logger="fastapiobserver.middleware"):
+        asyncio.run(main())
+
+    calls = {
+        record.event["path"]: record.event.get("http", {}).get("count")
+        for record in caplog.records
+        if record.message == "request.completed"
+    }
+    assert calls == {"/leaf": None, "/inner": 2, "/outer": 1}
 
 
 @pytest.mark.parametrize("traced", [False, True])

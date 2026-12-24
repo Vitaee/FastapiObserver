@@ -24,7 +24,15 @@ from ..loop_watchdog import last_loop_block_window
 from ..metrics import MetricsBackend, NoopMetricsBackend
 from ..pools import check_pools
 from ..plugins import _METRIC_HOOKS
-from ..request_context import _N_PLUS_ONE_MIN_REPEATS, UNMATCHED_ROUTE, RequestState
+from ..request_context import (
+    _N_PLUS_ONE_MIN_REPEATS,
+    UNMATCHED_ROUTE,
+    RequestState,
+    call_server,
+    clear_request_context,
+    enter_request_context,
+    restore_request_context,
+)
 from ..security import (
     SecurityPolicy,
     TrustedProxyPolicy,
@@ -99,9 +107,13 @@ class _Answer:
 
     start: float
     status_code: int | None = None  # None until the response starts
+    finished_at: float | None = None  # when its last body left
     exchange: _Exchange | None = None  # None until the request reaches the middleware
+    attempts: int = 0  # how often it got there: a middleware outside can try again
+    attempt: int | None = None  # whose response it is. None if something outside answers itself
     # What ResponseObserver has to finish: the exchanges still without a response.
     unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]] = field(default_factory=list)
+    over: bool = False  # ResponseObserver is done. The endpoint can still run, after a timeout.
 
 
 @dataclass(slots=True, eq=False)
@@ -131,6 +143,39 @@ class _Exchange:
     # What to log it in, for a request that ResponseObserver finishes.
     context: Context | None = None
     answer: _Answer | None = None
+    attempt: int = 0
+
+    @property
+    def client_answer(self) -> _Answer | None:
+        """What the client gets, unless that is the response of another attempt."""
+        answer = self.answer
+        return answer if answer is not None and answer.attempt in (None, self.attempt) else None
+
+    @property
+    def client_status(self) -> int | None:
+        """The status the client already got, from the app or from a middleware outside."""
+        answer = self.client_answer
+        if answer is not None:
+            return answer.status_code
+        return self.status_code if self.has_response else None
+
+    @property
+    def finished_at(self) -> float | None:
+        """When the client had the whole response. The app can be cancelled before it knows."""
+        answer = self.client_answer
+        if self.response_finished is None and answer is not None:
+            return answer.finished_at
+        return self.response_finished
+
+    def forget_response(self) -> None:
+        """The app's response never got to the client: a middleware outside, such as GZip,
+        still had it when the app failed."""
+        self.has_response = self.has_trailers = False
+        self.response_started = self.first_body = None
+        self.response_bytes = 0
+        self.response_body.clear()
+        if self.client_answer is not None:
+            self.client_answer.attempt = None
 
 
 @dataclass(slots=True, eq=False)
@@ -201,7 +246,11 @@ class RequestLoggingMiddleware:
             _finish_all(answer.unanswered)
         exchange = self._begin(scope)
         if answer is not None:
-            answer.exchange, exchange.answer = exchange, answer
+            exchange.answer = answer
+            answer.exchange = exchange
+            exchange.attempt = answer.attempts = answer.attempts + 1
+        else:  # added by hand, so there is no ResponseObserver to do this
+            receive, send = partial(call_server, receive), partial(_send_to_server, send)
         try:
             check_pools()
             await self.app(
@@ -212,27 +261,31 @@ class RequestLoggingMiddleware:
         except Exception as exc:
             exchange.error = exc
             exchange.traceback = exc.__traceback__
-            if exchange.response_started is None:
-                exchange.status_code = 500
-                self._leave_unanswered(exchange)
+            self._settle(exchange, 500)
             raise
         except get_cancelled_exc_class():
             # The client left, the server is shutting down or a timeout fired.
             # Not a server error: without a response, use nginx's 499.
             exchange.cancelled = True
-            if exchange.response_started is None:
-                exchange.status_code = 499
-                self._leave_unanswered(exchange)
+            self._settle(exchange, 499)
             raise
         finally:
             if exchange.context is None:
                 self._finish(exchange)
 
-    def _leave_unanswered(self, exchange: _Exchange) -> None:
-        """Let ``ResponseObserver`` finish the exchange, once something outside answers."""
-        if exchange.answer is not None:
-            exchange.context = copy_context()
-            exchange.answer.unanswered.append((self, exchange))
+    def _settle(self, exchange: _Exchange, status_code: int) -> None:
+        """Give an exchange that failed or was cancelled the status that the client got, or
+        *status_code* and let ``ResponseObserver`` finish it, once something outside answers."""
+        if exchange.client_status is not None:
+            exchange.status_code = exchange.client_status
+        elif exchange.response_finished is None:
+            exchange.forget_response()
+            exchange.status_code = status_code
+            answer = exchange.answer
+            # What comes after a retry began, or after the observer is done, isn't its answer.
+            if answer is not None and answer.exchange is exchange:
+                exchange.context = copy_context()
+                answer.unanswered.append((self, exchange))
 
     def _begin(self, scope: Scope, start: float | None = None) -> _Exchange:
         start = time.perf_counter() if start is None else start
@@ -262,7 +315,7 @@ class RequestLoggingMiddleware:
     async def _receive(self, exchange: _Exchange, receive: Receive) -> Message:
         message = await receive()
         if (message["type"] == "http.disconnect" and exchange.disconnected_at is None
-                and exchange.response_finished is None):
+                and exchange.finished_at is None):  # servers say it after a whole response too
             exchange.disconnected_at = time.perf_counter()
             exchange.state.disconnected = True
         exchange.request_body.capture_from_message(message, "http.request")
@@ -271,10 +324,12 @@ class RequestLoggingMiddleware:
     async def _send(self, exchange: _Exchange, send: Send, message: Message) -> None:
         message_type = message["type"]
         if message_type == "http.response.start":
-            answered = exchange.answer.status_code if exchange.answer is not None else None
+            answered = exchange.client_status
             # What the client already got counts, such as the 504 of a timeout middleware.
             exchange.status_code = int(message.get("status", 500)) if answered is None else answered
             exchange.has_response = True
+            if exchange.answer is not None and exchange.answer.status_code is None:
+                exchange.answer.attempt = exchange.attempt
             exchange.has_trailers = bool(message.get("trailers", False))
             headers = message.get("headers", [])
             if self.security_policy.log_response_body:
@@ -288,9 +343,7 @@ class RequestLoggingMiddleware:
 
         is_body = message_type == "http.response.body"
         # A server such as Granian can send a file by itself, given its path.
-        last_body = message_type == "http.response.pathsend" or (
-            is_body and not message.get("more_body", False)
-        )
+        last_body = _is_last_body(message)
         exchange.response_body.capture_from_message(message, "http.response.body")
         if last_body and exchange.state.span is not None:
             # ASGI tracing may end its server span inside send(final_body).
@@ -330,15 +383,22 @@ class RequestLoggingMiddleware:
             else:
                 _run_in(exchange.context, self._finalize_request, exchange)
         finally:
-            self.context_manager.cleanup(exchange.state)
+            exchange.state.close()
+            if exchange.answer is None:  # no ResponseObserver restores the context
+                clear_request_context()
+            # The traceback leads back here. Without this, a failed request stays in memory
+            # until the garbage collector finds the cycle.
+            exchange.error = exchange.traceback = exchange.context = None
 
     def _finalize_request(self, exchange: _Exchange) -> None:
         app_finished = time.perf_counter()
         start, state = exchange.start, exchange.state
-        disconnected_at, finished_at = exchange.disconnected_at, exchange.response_finished
-        if (disconnected_at is not None and exchange.response_started is None
-                and exchange.error is None):
-            exchange.status_code = 499
+        disconnected_at, finished_at = exchange.disconnected_at, exchange.finished_at
+        if exchange.response_started is None and exchange.error is None:
+            if exchange.client_status is not None:
+                exchange.status_code = exchange.client_status
+            elif disconnected_at is not None:
+                exchange.status_code = 499
         _tag_pauses(state, start, app_finished)
         app_duration_seconds = max(0.0, app_finished - start)
         duration_seconds = max(
@@ -420,7 +480,7 @@ class RequestLoggingMiddleware:
         metric_method = exchange.method if exchange.method in _HTTP_METHODS else "_OTHER"
         self._emit_request_diagnostics(metric_method, route_template, state)
 
-        if finished_at is None:
+        if exchange.response_finished is None:  # else it's counted already
             self._observe_response(exchange, duration_seconds)
 
     async def _handle_websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -455,7 +515,7 @@ class RequestLoggingMiddleware:
             try:
                 self._finalize_session(session)
             finally:
-                self.context_manager.cleanup(state)
+                state.close()
 
     async def _receive_message(self, session: _Session, receive: Receive) -> Message:
         message = await receive()
@@ -644,6 +704,21 @@ def _finish_all(unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]]) ->
         middleware._finish(exchange)
 
 
+def _is_last_body(message: Message) -> bool:
+    # A server such as Granian can send a file by itself, given its path.
+    return message["type"] == "http.response.pathsend" or (
+        message["type"] == "http.response.body" and not message.get("more_body", False)
+    )
+
+
+async def _send_to_server(send: Send, message: Message) -> None:
+    """Send *message*. A server starts the connection's next request with the last one."""
+    if _is_last_body(message):
+        await call_server(send, message)
+    else:
+        await send(message)
+
+
 class ResponseObserver:
     """Completes the requests that something outside ``RequestLoggingMiddleware`` answers.
 
@@ -657,23 +732,46 @@ class ResponseObserver:
     middleware: RequestLoggingMiddleware
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
+        outer_context = enter_request_context()
+        try:
+            if scope["type"] == "http":
+                await self._observe(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
+        finally:
+            restore_request_context(outer_context)
+
+    async def _observe(self, scope: Scope, receive: Receive, send: Send) -> None:
+        receive, send = partial(call_server, receive), partial(_send_to_server, send)
         answer = scope[_ANSWER_KEY] = _Answer(start=time.perf_counter())
 
         async def observed_send(message: Message) -> None:
-            if message["type"] == "http.response.start":
+            starts = (
+                message["type"] == "http.response.start"
+                and answer.status_code is None
+                and not answer.over
+            )
+            if starts:
                 answer.status_code = int(message.get("status", 500))
                 if answer.exchange is None:
                     self._begin_late(scope, answer)
-                elif not answer.exchange.has_response:
+                elif answer.attempt is None:
                     # The endpoint is still busy, so this comes from a timeout middleware.
                     message = self.middleware._with_request_id(message, answer.exchange)
             forward = send
             for middleware, exchange in answer.unanswered:
                 forward = partial(middleware._send, exchange, forward)
-            await forward(message)
+            try:
+                await forward(message)
+            except BaseException:
+                if starts:
+                    answer.status_code = None  # it didn't get to the client
+                raise
+            if _is_last_body(message) and answer.finished_at is None:
+                answer.finished_at = time.perf_counter()
 
         try:
             await self.app(scope, receive, observed_send)
@@ -684,6 +782,10 @@ class ResponseObserver:
             raise
         finally:
             _finish_all(answer.unanswered)
+            answer.over = True
+            # Else scope -> answer -> exchange -> scope keeps the request in memory until the
+            # garbage collector finds the cycle.
+            answer.exchange = None
 
     def _begin_late(self, scope: Scope, answer: _Answer) -> None:
         """Observe a request from its response on, as nothing before that passed it on."""

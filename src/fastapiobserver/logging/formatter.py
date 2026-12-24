@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import traceback
 from datetime import datetime, timezone
 from collections.abc import Mapping
-from types import TracebackType
 from typing import Any, Callable
 
 from .._version import __version__
@@ -14,9 +11,9 @@ from ..config import ObservabilitySettings
 from ..plugins import apply_log_enrichers
 from ..request_context import get_request_id, get_span_id, get_trace_id, get_user_context
 from ..security import SecurityPolicy, sanitize_record
-from ..security.redaction import redact_error_text
 from ..utils import safe_str
-from .queueing import MAX_MESSAGE_CHARS, format_message
+from .queueing import format_message
+from .snapshot import error_text, snapshot, snapshot_error
 from .volume import count_log_bytes
 
 LOG_SCHEMA_VERSION = "1.0.0"
@@ -95,23 +92,38 @@ class StructuredJsonFormatter(logging.Formatter):
             # after a few such lines the circuit breaker would stop the whole output.
             payload.pop("user_context", None)
             payload["event"] = {"log_format_error": type(error).__name__}
-            line = _json_dumps(sanitize_record(payload, self.security_policy))
+            try:
+                line = _json_dumps(self._sanitize(payload))
+            except Exception:
+                # The message may hold what the sanitizer would have removed.
+                payload["message"] = "<withheld: sanitize_payload failed>"
+                line = _json_dumps(sanitize_record(payload, self.security_policy))
         count_log_bytes(record, line)
         return line
 
     def _complete(self, payload: dict[str, Any], record: logging.LogRecord) -> dict[str, Any]:
         """*payload* with the application's data, enriched and redacted."""
         event = getattr(record, "event", None)
-        if isinstance(event, dict):
-            payload["event"] = event
+        if not isinstance(event, dict):
+            event = snapshot(event)
+        if event is not None:
+            payload["event"] = event if isinstance(event, dict) else {"value": event}
 
-        if record.exc_info:
-            payload["error"] = _build_structured_error(record, self)
+        error = getattr(record, "_error", None)
+        if error is not None:
+            payload["error"] = error
+        elif record.exc_info:
+            payload["error"] = snapshot_error(record.exc_info)
+        if record.stack_info:
+            payload["stack_info"] = error_text(record.stack_info)
 
         if not getattr(record, "_skip_enrichers", False):
             enriched = self._enrich_event(dict(payload))
             if isinstance(enriched, Mapping):
                 payload = _as_dict(enriched)
+        return self._sanitize(payload)
+
+    def _sanitize(self, payload: dict[str, Any]) -> dict[str, Any]:
         sanitized = self._sanitize_payload(payload, self.security_policy)
         return _as_dict(sanitized) if isinstance(sanitized, Mapping) else payload
 
@@ -128,53 +140,3 @@ def _json_dumps(payload: dict[str, Any]) -> str:
         # JSON has no NaN or Infinity, and log stores reject a line that holds one.
         line = json.dumps(payload, default=safe_str)
         return json.dumps(json.loads(line, parse_constant=lambda _: None))
-
-
-def _build_structured_error(
-    record: logging.LogRecord,
-    formatter: logging.Formatter,
-) -> dict[str, str]:
-    exc_info = record.exc_info
-    if not exc_info:
-        return {"type": "", "message": "", "stacktrace": ""}
-
-    if not isinstance(exc_info, tuple) or len(exc_info) != 3:
-        return {
-            "type": "Exception",
-            "message": "",
-            "stacktrace": "",
-        }
-
-    exc_type, exc_value, exc_tb = exc_info
-    error_type = exc_type.__name__ if exc_type is not None else "Exception"
-    return {
-        "type": error_type,
-        "message": _error_text(safe_str(exc_value)) if exc_value is not None else "",
-        "stacktrace": _error_text(formatter.formatException(exc_info)),
-        "fingerprint": _generate_error_fingerprint(error_type, exc_tb),
-    }
-
-
-def _error_text(text: str) -> str:
-    """*text* redacted, and without its middle if it's longer than a log message may be.
-
-    A stack trace starts with where the error came from and ends with what it was.
-    """
-    text = redact_error_text(text)
-    cut = len(text) - MAX_MESSAGE_CHARS
-    if cut <= 0:
-        return text
-    half = MAX_MESSAGE_CHARS // 2
-    return f"{text[:half]}... [{cut} characters cut] ...{text[-half:]}"
-
-
-def _generate_error_fingerprint(error_type: str, exc_tb: TracebackType | None) -> str:
-    """Hash the exception type and the file, function and source of each frame.
-
-    The message is left out, since it often holds IDs that differ each time the
-    same bug is hit, and so are line numbers, which shift with unrelated edits.
-    """
-    frames = "".join(
-        f"{frame.filename}:{frame.name}:{frame.line}\n" for frame in traceback.extract_tb(exc_tb)
-    )
-    return hashlib.sha256(f"{error_type}\n{frames}".encode("utf-8")).hexdigest()[:32]

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from fastapi import FastAPI
@@ -10,6 +10,7 @@ from pydantic import AliasChoices, ValidationError
 from fastapiobserver import install_observability
 from fastapiobserver.config import ObservabilitySettings, misspelled_env_vars
 from fastapiobserver.control_plane import RuntimeControlSettings
+from fastapiobserver.logging import shutdown_logging
 from fastapiobserver.otel import OTelLogsSettings, OTelMetricsSettings, OTelSettings
 from fastapiobserver.security import SecurityPolicy, TrustedProxyPolicy
 
@@ -68,6 +69,13 @@ def test_an_empty_variable_leaves_its_alternative_in_effect(
 
     assert ObservabilitySettings.from_env().service == "payments-api"
     assert OTelSettings.from_env().protocol == "http/protobuf"
+
+
+def test_a_value_given_in_code_wins_over_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OBS_SERVICE_NAME", "from-env")
+    monkeypatch.setenv("OBS_METRICS_ENABLED", "true")
+    settings = ObservabilitySettings(service="from-code", metrics_enabled=False)
+    assert (settings.service, settings.metrics_enabled) == ("from-code", False)
 
 
 def test_observability_settings_normalize_values() -> None:
@@ -209,6 +217,55 @@ def test_sdk_disabled_turns_export_off(
     monkeypatch.setenv(enabled_variable, "true")
     monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
     assert settings_class.from_env().enabled is False
+
+
+def test_sdk_disabled_keeps_the_logs_of_an_app_that_exports_them_in_code(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    install_observability(
+        FastAPI(),
+        metrics_enabled=False,
+        otel_logs_settings=OTelLogsSettings(enabled=True, logs_mode="otlp"),
+    )
+    logging.getLogger("tests").info("order.paid")
+    shutdown_logging()
+    assert '"message": "order.paid"' in capsys.readouterr().out
+
+
+def test_settings_in_code_leave_the_rest_to_opentelemetrys_variables(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "0.25")
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "5000")
+
+    traces = OTelSettings(enabled=True).with_standard_env()
+    assert (traces.enabled, traces.protocol, traces.trace_sampling_ratio) == (
+        True, "http/protobuf", 0.25,
+    )
+    metrics = OTelMetricsSettings(protocol="grpc").with_standard_env()
+    assert (metrics.enabled, metrics.protocol, metrics.export_interval_millis) == (
+        False, "grpc", 5000,
+    )
+
+
+def test_settings_in_code_keep_what_the_environment_says_nothing_about(
+    clean_otel_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class CompanySettings(OTelSettings):
+        protocol: Literal["grpc", "http/protobuf"] = "http/protobuf"
+        trace_sampling_ratio: float = 0.5
+
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "2")  # can't be used
+    monkeypatch.setenv("OBS_OTEL_ENABLED", "maybe")  # not asked for by settings in code
+
+    settings = CompanySettings(enabled=True).with_standard_env()
+
+    assert (settings.enabled, settings.protocol, settings.trace_sampling_ratio) == (
+        True, "http/protobuf", 0.5,
+    )
+    assert list(settings._invalid_env_vars) == ["OTEL_TRACES_SAMPLER_ARG"]
 
 
 @pytest.mark.parametrize(

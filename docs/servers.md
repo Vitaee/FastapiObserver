@@ -23,6 +23,8 @@ its startup lines and its access line appear as plain text beside the JSON lines
 uvicorn.run(app, host="0.0.0.0", port=8000, log_config=None)
 ```
 
+Uvicorn can start a request in the context of the one before it on the same connection, if that one had a body over 64 KB. This library's request ID, user and query count stay out of that. Those of OpenTelemetry's instrumentation and context variables of your own don't: a request can then join the trace of the one before. `uvicorn --reset-contextvars` prevents that. FastAPI's own tracing, which this library uses from FastAPI 0.142 on, isn't affected.
+
 Uvicorn's own handling of `X-Forwarded-For`, on by default, works with the library's; see [behind a proxy](security.md#behind-a-proxy).
 
 ## gunicorn with `UvicornWorker`
@@ -60,6 +62,11 @@ Leave the root logger without handlers: in each worker, `install_observability()
 ### Several workers and `--preload`
 
 With `--preload`, Gunicorn imports your app and runs `install_observability()` in the master process before forking workers. Each worker gets its own log queue and listener thread after the fork, as described under [the log pipeline](architecture.md#the-log-pipeline). The event-loop watchdog, the thread-pool watcher and the garbage-collection timer start in each worker's ASGI lifespan. With `--preload` and OTLP export enabled, prefer `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` over gRPC channels created pre-fork.
+
+If whatever reads the output falls behind, lines wait in each worker's queue:
+
+- **A worker killed with `SIGKILL`** takes the lines it hasn't written yet with it.
+- **Two workers' lines can be mixed.** The system keeps a line in one piece on a shared, full pipe only up to 4 KB on Linux and 512 bytes on macOS. The `app.log` in `OBS_LOG_DIR` isn't affected.
 
 ### Prometheus multiprocess mode
 
