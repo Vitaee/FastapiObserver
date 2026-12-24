@@ -130,6 +130,12 @@ def test_security_policy_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert policy.max_body_length == 512
 
 
+def test_media_types_from_the_environment_are_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OBS_BODY_CAPTURE_MEDIA_TYPES", "Application/JSON; charset=utf-8,Text/Plain")
+
+    assert SecurityPolicy.from_env().body_capture_media_types == ("application/json", "text/plain")
+
+
 def test_security_policy_rejects_invalid_max_body_length() -> None:
     with pytest.raises(ValidationError, match="max_body_length"):
         SecurityPolicy(max_body_length=0)

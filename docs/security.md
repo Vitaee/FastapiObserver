@@ -8,7 +8,7 @@
 | Sensitive key masking | `ON` | Protect fields like `password`, `token`, `secret` |
 | Sensitive header masking | `ON` | Protect `authorization`, `cookie`, `x-api-key` |
 | Query string in logged path | Excluded | Prevent accidental token leakage |
-| Request ID trust boundary | Trusted CIDRs only | Prevent spoofed correlation IDs |
+| Request and trace ID trust boundary | Trusted CIDRs only | Prevent spoofed correlation IDs |
 
 ### What redaction covers
 
@@ -25,13 +25,19 @@ and `X-Auth-Token`; `api_key` covers `x_api_key`. Part of a word does not match:
 `max_tokens`, `tokenizer`, `passwordless` and `secretary` stay visible. This can
 mask a harmless field such as `token_type` or `password_changed_at`.
 
+The fields of an object match too. In `event`, `user_context` and enriched fields, Pydantic
+models, dataclasses, named tuples and database rows are logged as objects with one value per
+field, and sets as lists. A field that the class leaves out of its `repr()`, as with
+`Field(repr=False)`, is left out of the log line. Any other object is logged as its `str()`,
+without looking inside. A container that holds itself is cut with `<circular reference>`.
+
 `OBS_REDACTED_FIELDS` and `OBS_REDACTED_HEADERS` add names to the built-in or preset
 list, and those match the same way. To set the exact list, pass
 `SecurityPolicy(redacted_fields=...)` in code.
 
 Exception text has no field names, so known patterns are masked instead. This covers
-request exception summaries, JSON `error.message` / `error.stacktrace`, and the
-library's OTLP exception attributes:
+request exception summaries, JSON `error.message` / `error.stacktrace`, exceptions
+logged as a value in `event`, and the library's OTLP exception attributes:
 
 - URL user/password pairs: `postgresql://user:password@db/app` becomes
   `postgresql://***:***@db/app`.
@@ -62,7 +68,9 @@ database's error message, which on PostgreSQL can hold the conflicting key.
 ### Behind a proxy
 
 A request's `X-Request-ID` and `traceparent` count only when they come from an address in
-`OBS_TRUSTED_CIDRS`, by default private networks and loopback. With
+`OBS_TRUSTED_CIDRS`, by default private networks and loopback. With tracing on, the trace
+headers of any other sender are removed from the request before anything reads them, so it
+can neither join another trace nor force its own to be sampled. With
 `OBS_HONOR_FORWARDED_HEADERS=true`, `client_ip` is the rightmost address in
 `X-Forwarded-For` that isn't in one of those networks.
 
@@ -70,6 +78,8 @@ A request's `X-Request-ID` and `traceparent` count only when they come from an a
   `203.0.113.7:51234`, and AWS load balancers can be set to.
 - **IPv4 on an IPv6 socket counts as IPv4.** `::ffff:10.0.0.5`, as a server listening on
   `::` sees the peer, is trusted and logged like `10.0.0.5`.
+- **A Unix socket counts as local.** Its peer has no address, so it is trusted like
+  `127.0.0.1`.
 - **Uvicorn can hide the proxy.** For the proxies in its `--forwarded-allow-ips`, by
   default one on the same host, Uvicorn puts the client's address in place of the proxy's.
   Such a request counts as coming from `127.0.0.1`, so the proxy's request ID is accepted

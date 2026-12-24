@@ -10,7 +10,7 @@ from ..request_context import UNMATCHED_ROUTE, get_request_state, route_template
 # Label for lines written outside a request, such as startup and background work.
 NO_REQUEST = "<none>"
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()  # reentrant like ReentrantQueue, for use without that queue
 _BYTES_BY_ROUTE: dict[str, int] = {}
 # Off until something exports the counts.
 COUNTING = False

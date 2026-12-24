@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 
 from ..config import ObservabilitySettings
-from ..metrics import MetricsBackend, collapse_dynamic_segments
+from ..metrics import MetricsBackend
 from ..plugins import emit_metric_hooks
 from starlette.requests import Request
 from starlette.responses import Response
@@ -30,9 +30,8 @@ class _MetricsRecorder:
         duration_seconds: float,
         scope: Scope | None = None,
     ) -> None:
-        collapsed_path = collapse_dynamic_segments(path)
         excluded_urls = self.settings.metrics_exclude_paths
-        
+
         if scope and "app" in scope:
             app = scope["app"]
             state = getattr(app.state, "_observability_state", None)
@@ -42,16 +41,12 @@ class _MetricsRecorder:
 
         # Also check the request's own path: unmatched requests share one label.
         raw_path = scope.get("path") if scope else None
-        if (
-            path in excluded_urls
-            or collapsed_path in excluded_urls
-            or raw_path in excluded_urls
-        ):
+        if path in excluded_urls or raw_path in excluded_urls:
             return
         try:
             self.metrics_backend.observe(
                 method=method,
-                path=collapsed_path,
+                path=path,
                 status_code=status_code,
                 duration_seconds=duration_seconds,
             )

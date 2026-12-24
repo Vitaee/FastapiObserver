@@ -29,12 +29,19 @@ def _extract_proxy_ip(scope: Scope) -> str | None:
 
     For the proxies it trusts, by default one on the same host, Uvicorn replaces the
     address with the client's and sets port 0, which no connection has. The proxy's own
-    address is lost then, so the proxy counts as local.
+    address is lost then, so the proxy counts as local. One that connects over a Unix
+    socket has no address, and is local.
     """
-    client = scope.get("client")
-    if client and client[-1] == 0:
+    client, server = scope.get("client"), scope.get("server")
+    over_unix_socket = not client and server and server[1] is None  # (path, None)
+    if over_unix_socket or (client and client[-1] == 0):
         return "127.0.0.1"
     return _extract_scope_client_ip(scope)
+
+
+def is_trusted_source(scope: Scope, policy: TrustedProxyPolicy) -> bool:
+    """Whether the request's identity headers count, such as its request ID."""
+    return is_trusted_client_ip(_extract_proxy_ip(scope), policy)
 
 
 class _IpResolver:
@@ -60,7 +67,6 @@ class _IpResolver:
         headers: list[tuple[bytes, bytes]],
     ) -> tuple[str | None, bool]:
         client_ip = resolve_client_ip(_extract_scope_client_ip(scope), headers, self.policy)
-        trusted_source = is_trusted_client_ip(_extract_proxy_ip(scope), self.policy)
-        return client_ip, trusted_source
+        return client_ip, is_trusted_source(scope, self.policy)
 
-__all__ = ["_IpResolver", "_extract_scope_client_ip"]
+__all__ = ["_IpResolver", "_extract_scope_client_ip", "is_trusted_source"]

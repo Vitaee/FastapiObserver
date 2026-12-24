@@ -17,3 +17,5 @@ _SINK_CIRCUIT_BREAKERS: list["SinkCircuitBreakerHandler"] = []
 _MANAGED_HANDLERS: weakref.WeakSet[logging.Handler] = weakref.WeakSet()
 _HELD_LOG_FILTER: "HeldLogFilter | None" = None
 _ATEXIT_SHUTDOWN_REGISTERED = False
+_FLUSHES_BEFORE_MULTIPROCESSING_EXIT = False
+_STUCK_STREAMS: list[object] = []  # only in a child, see _replace_stuck_streams()

@@ -41,11 +41,17 @@ settings = ObservabilitySettings(
 )
 install_observability(app, settings)
 
+# Stop Loguru from writing to stderr itself, which bypasses redaction.
+loguru_logger.remove()
 # Forward all Loguru records into fastapi-observer's stdlib pipeline.
 bridge_id = install_loguru_bridge()
 
 loguru_logger.bind(event={"component": "checkout"}).info("payment.started")
 ```
+
+`remove()` drops every handler that Loguru has, by default one on stderr. Without it,
+each line is also written there as Loguru formats it, with nothing masked and, in
+tracebacks, the values of local variables. Add your own sinks after it.
 
 ## Structured Context
 

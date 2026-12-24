@@ -130,6 +130,7 @@ def test_explicit_trace_exclusions_are_not_extended_with_discovered_routes() -> 
 
     from fastapiobserver import fastapi as fastapi_module
     from fastapiobserver.otel.exclusions import NativeExclusions
+    from fastapiobserver.security import TrustedProxyPolicy
 
     app = FastAPI()
 
@@ -138,7 +139,9 @@ def test_explicit_trace_exclusions_are_not_extended_with_discovered_routes() -> 
         return None
 
     settings = ObservabilitySettings(otel_excluded_urls="")  # type: ignore[arg-type]
-    app._telemetry = {"exclude": NativeExclusions(build_excluded_urls_csv(settings))}
+    app._telemetry = {
+        "exclude": NativeExclusions(build_excluded_urls_csv(settings), TrustedProxyPolicy())
+    }
     app.state._observability_state = fastapi_module.ObservabilityRuntimeState(settings=settings)
 
     fastapi_module._auto_discover_excluded_routes(app, settings)

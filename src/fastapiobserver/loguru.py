@@ -79,6 +79,9 @@ def install_loguru_bridge(
 ) -> int:
     """Install a Loguru -> stdlib bridge and return the Loguru handler id.
 
+    Loguru's own handlers stay, such as its default one, which writes each line to stderr
+    without redaction. Call ``logger.remove()`` first to drop them.
+
     fastapi-observer writes logs from a queue already, so ``enqueue=True`` is only for
     logging from several processes. Those lines keep their request ID, user and trace,
     but ``OBS_LOG_SAMPLE_RATE`` and ``OBS_LOG_LEVEL_ON_ERROR`` don't see their request.

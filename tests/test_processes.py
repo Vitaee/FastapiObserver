@@ -56,6 +56,58 @@ def test_a_forked_child_keeps_logging_and_does_not_repeat_the_parents_lines() ->
     assert sorted(messages) == ["before fork", "in child", "in parent"]
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_child_forked_while_the_output_is_stuck_can_still_log() -> None:
+    # The parent's listener waits for a full pipe, and so holds the lock of its stream.
+    _run(
+        """
+        import logging, os, sys
+        from fastapiobserver import ObservabilitySettings, setup_logging
+        from fastapiobserver.logging import flush_logging
+
+        read, write = os.pipe()
+        sys.stdout = open(write, "w")
+        setup_logging(ObservabilitySettings())
+        log = logging.getLogger("fork-test")
+        log.info("large", extra={"event": {"data": "x" * 500_000}})
+        os.read(read, 1)  # returns once the listener is writing, which it can't finish
+        pid = os.fork()
+        if pid == 0:
+            log.info("in child")
+            flush_logging(20)
+            os._exit(0)
+        output = b""
+        while b"in child" not in output:
+            output += os.read(read, 65536)  # the 60 s limit of this test ends a silent child
+        os._exit(0)
+        """
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_lines_of_a_forked_multiprocessing_child_are_written_before_it_exits() -> None:
+    stdout = _run(
+        """
+        import logging, multiprocessing
+        from fastapiobserver import ObservabilitySettings, setup_logging
+
+        setup_logging(ObservabilitySettings())
+        log = logging.getLogger("fork-test")
+        def work(name):
+            log.info(name)
+            if name == "child":
+                nested = multiprocessing.get_context("fork").Process(target=work, args=("nested",))
+                nested.start()
+                nested.join()
+        child = multiprocessing.get_context("fork").Process(target=work, args=("child",))
+        child.start()
+        child.join()
+        """
+    )
+    messages = [json.loads(line)["message"] for line in stdout.splitlines()]
+    assert sorted(messages) == ["child", "nested"]
+
+
 def test_multiprocess_workers_are_summed_at_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

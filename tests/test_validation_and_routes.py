@@ -3,18 +3,39 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 import pytest
+from starlette.testclient import WebSocketDenialResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver.middleware import validation as validation_module
+
+
+class _Line(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    unit_price: float = Field(alias="unitPrice")
+
+
+class _Card(BaseModel):
+    kind: Literal["card"]
+    digits: int
+
+
+class _Voucher(BaseModel):
+    kind: Literal["voucher"]
+
+
+class _Checkout(BaseModel):
+    lines: list[_Line]
+    shares: dict[str, int]
+    payment: Annotated[_Card | _Voucher, Field(discriminator="kind")]
 
 
 class _Item(BaseModel):
@@ -78,6 +99,57 @@ def test_validation_errors_log_loc_and_type_without_values_and_increment_metric(
     assert metric_value("body.secret_token") - before_token == 1
     # Both array items collapse to the same `body.items[].price` metric label.
     assert metric_value("body.items[].price") - before_price == 2
+
+
+def test_keys_chosen_by_the_client_stay_out_of_validation_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def paging(limit: Annotated[int, Query()]) -> int:
+        return limit
+
+    router = APIRouter()
+
+    @router.post("/orders")
+    def create_order(checkout: _Checkout) -> None: ...
+
+    app = FastAPI()
+    app.include_router(router, dependencies=[Depends(paging)])
+    install_observability(app, ObservabilitySettings(), metrics_enabled=False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapiobserver.middleware"):
+        TestClient(app).post(
+            "/orders?limit=x",
+            json={
+                "lines": [{"unitPrice": "x", "alice@example.com": 1}],
+                "shares": {"alice@example.com": "x"},
+                "payment": {"kind": "card", "digits": "x"},
+            },
+        )
+
+    [record] = [r for r in caplog.records if r.message == "request.client_error"]
+    assert record.event["validation_errors"] == [  # type: ignore[attr-defined]
+        {"loc": "query.limit", "type": "int_parsing"},
+        {"loc": "body.lines[0].unitPrice", "type": "float_parsing"},
+        {"loc": "body.lines[0].<key>", "type": "extra_forbidden"},
+        {"loc": "body.shares.<key>", "type": "int_parsing"},
+        {"loc": "body.payment.card.digits", "type": "int_parsing"},
+    ]
+
+
+def test_a_validation_handler_can_be_an_object_with_an_async_call() -> None:
+    class Handler:
+        async def __call__(self, request: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse({"custom_error": True}, status_code=422)
+
+    app = FastAPI(exception_handlers={RequestValidationError: Handler()})
+    install_observability(app, ObservabilitySettings(), metrics_enabled=False)
+
+    @app.get("/items/{item_id}")
+    def get_item(item_id: int) -> None: ...
+
+    response = TestClient(app).get("/items/not-a-number")
+
+    assert (response.status_code, response.json()) == (422, {"custom_error": True})
 
 
 def test_custom_validation_exception_handler_registered_after_install_is_preserved(
@@ -450,6 +522,24 @@ def test_websocket_coverage_and_diagnostics(
     assert failed_event["accepted"] is True
     assert failed_event["close_code"] == 1006
     assert failed.exc_info is not None
+
+
+def test_a_websocket_rejected_with_a_response_is_logged_with_its_status(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = FastAPI()
+
+    @app.websocket("/ws")
+    async def reject(websocket: WebSocket) -> None:
+        await websocket.send_denial_response(JSONResponse({}, status_code=401))
+
+    install_observability(app, ObservabilitySettings(), metrics_enabled=False)
+    with caplog.at_level(logging.INFO, logger="fastapiobserver.middleware"):
+        with pytest.raises(WebSocketDenialResponse), TestClient(app).websocket_connect("/ws"):
+            pass
+
+    [rejected] = [r for r in caplog.records if r.message == "websocket.rejected"]
+    assert rejected.event["close_code"] == 401  # type: ignore[attr-defined]
 
 
 def test_client_closing_a_websocket_is_logged_as_closed(

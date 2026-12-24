@@ -183,8 +183,8 @@ def test_auto_discover_excluded_routes_and_parameterized_paths() -> None:
     def hidden_item(item_id: int):
         return item_id
 
-    @app.get("/docs")
-    def docs():
+    @app.head("/visible", include_in_schema=False)
+    def visible_head():
         pass
 
     settings = ObservabilitySettings(
@@ -200,7 +200,6 @@ def test_auto_discover_excluded_routes_and_parameterized_paths() -> None:
     assert "/metrics" in excluded_urls
     assert "/hidden" in excluded_urls
     assert "/hidden/{item_id}" in excluded_urls
-    assert "/hidden/:id" in excluded_urls
     assert "/docs" in excluded_urls
     assert "/visible" not in excluded_urls
 

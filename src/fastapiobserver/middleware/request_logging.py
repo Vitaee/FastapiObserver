@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from contextvars import Context, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from types import TracebackType
 from typing import Any, Callable
@@ -50,8 +50,8 @@ _HTTP_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
 )
 _CONTEXT_FILTERS = (RequestIdFilter(), TraceContextFilter(), LogSamplingFilter())
-# Where ErrorResponseObserver takes over failed requests, in the ASGI scope.
-_UNANSWERED_KEY = "fastapiobserver.unanswered"
+# Where ResponseObserver keeps the request's _Answer, in the ASGI scope.
+_ANSWER_KEY = "fastapiobserver.answer"
 
 
 def _ws_frame_bytes(message: Message) -> int:
@@ -94,6 +94,17 @@ def _attach_state_fields(
 
 
 @dataclass(slots=True, eq=False)
+class _Answer:
+    """What the client gets, as ``ResponseObserver`` sees it from outside all middleware."""
+
+    start: float
+    status_code: int | None = None  # None until the response starts
+    exchange: _Exchange | None = None  # None until the request reaches the middleware
+    # What ResponseObserver has to finish: the exchanges still without a response.
+    unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]] = field(default_factory=list)
+
+
+@dataclass(slots=True, eq=False)
 class _Exchange:
     """An HTTP request and its response, as far as they went."""
 
@@ -107,6 +118,7 @@ class _Exchange:
     response_body: _BodyCapture
     start: float
     status_code: int = 500
+    has_response: bool = False  # of the app, or of what is outside once it is unanswered
     has_trailers: bool = False
     response_started: float | None = None
     first_body: float | None = None
@@ -116,8 +128,9 @@ class _Exchange:
     cancelled: bool = False
     error: Exception | None = None
     traceback: TracebackType | None = None  # without the frames outside the middleware
-    # What to log it in, for a request that ErrorResponseObserver took over.
+    # What to log it in, for a request that ResponseObserver finishes.
     context: Context | None = None
+    answer: _Answer | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -147,7 +160,10 @@ class RequestLoggingMiddleware:
         trusted_proxy_policy: TrustedProxyPolicy | None = None,
         metrics_backend: MetricsBackend | None = None,
         configure_logging: bool = True,
+        observer: ResponseObserver | None = None,
     ) -> None:
+        if observer is not None:
+            observer.middleware = self
         self.app = app
         self.settings = settings
         self.configure_logging = configure_logging
@@ -179,11 +195,13 @@ class RequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        unanswered = scope.get(_UNANSWERED_KEY)
-        if unanswered:
-            # A middleware outside this one caught the failure and tries again.
-            _finish_all(unanswered)
+        answer: _Answer | None = scope.get(_ANSWER_KEY)
+        if answer is not None:
+            # A middleware outside this one caught a failure and tries again.
+            _finish_all(answer.unanswered)
         exchange = self._begin(scope)
+        if answer is not None:
+            answer.exchange, exchange.answer = exchange, answer
         try:
             check_pools()
             await self.app(
@@ -196,9 +214,7 @@ class RequestLoggingMiddleware:
             exchange.traceback = exc.__traceback__
             if exchange.response_started is None:
                 exchange.status_code = 500
-                if unanswered is not None:
-                    exchange.context = copy_context()
-                    unanswered.append((self, exchange))
+                self._leave_unanswered(exchange)
             raise
         except get_cancelled_exc_class():
             # The client left, the server is shutting down or a timeout fired.
@@ -206,13 +222,20 @@ class RequestLoggingMiddleware:
             exchange.cancelled = True
             if exchange.response_started is None:
                 exchange.status_code = 499
+                self._leave_unanswered(exchange)
             raise
         finally:
             if exchange.context is None:
                 self._finish(exchange)
 
-    def _begin(self, scope: Scope) -> _Exchange:
-        start = time.perf_counter()
+    def _leave_unanswered(self, exchange: _Exchange) -> None:
+        """Let ``ResponseObserver`` finish the exchange, once something outside answers."""
+        if exchange.answer is not None:
+            exchange.context = copy_context()
+            exchange.answer.unanswered.append((self, exchange))
+
+    def _begin(self, scope: Scope, start: float | None = None) -> _Exchange:
+        start = time.perf_counter() if start is None else start
         policy = self.security_policy
         raw_headers = scope.get("headers", [])
         client_ip, trusted_source = self.ip_resolver.resolve(scope, raw_headers)
@@ -248,7 +271,10 @@ class RequestLoggingMiddleware:
     async def _send(self, exchange: _Exchange, send: Send, message: Message) -> None:
         message_type = message["type"]
         if message_type == "http.response.start":
-            exchange.status_code = int(message.get("status", 500))
+            answered = exchange.answer.status_code if exchange.answer is not None else None
+            # What the client already got counts, such as the 504 of a timeout middleware.
+            exchange.status_code = int(message.get("status", 500)) if answered is None else answered
+            exchange.has_response = True
             exchange.has_trailers = bool(message.get("trailers", False))
             headers = message.get("headers", [])
             if self.security_policy.log_response_body:
@@ -256,16 +282,15 @@ class RequestLoggingMiddleware:
                 exchange.response_body.set_enabled(
                     is_body_capturable(content_type, self.security_policy)
                 )
-            message = dict(message)
-            message["headers"] = _upsert_header(
-                headers, self.settings.response_request_id_header, exchange.request_id
-            )
-            await send(message)
+            await send(self._with_request_id(message, exchange))
             exchange.response_started = time.perf_counter()
             return
 
         is_body = message_type == "http.response.body"
-        last_body = is_body and not message.get("more_body", False)
+        # A server such as Granian can send a file by itself, given its path.
+        last_body = message_type == "http.response.pathsend" or (
+            is_body and not message.get("more_body", False)
+        )
         exchange.response_body.capture_from_message(message, "http.response.body")
         if last_body and exchange.state.span is not None:
             # ASGI tracing may end its server span inside send(final_body).
@@ -290,6 +315,14 @@ class RequestLoggingMiddleware:
                 exchange.response_finished = sent_at
                 self._observe_response(exchange, sent_at - exchange.start)
 
+    def _with_request_id(self, response_start: Message, exchange: _Exchange) -> Message:
+        headers = _upsert_header(
+            response_start.get("headers", []),
+            self.settings.response_request_id_header,
+            exchange.request_id,
+        )
+        return {**response_start, "headers": headers}
+
     def _finish(self, exchange: _Exchange) -> None:
         try:
             if exchange.context is None:
@@ -313,7 +346,7 @@ class RequestLoggingMiddleware:
         )
         if exchange.error is not None:
             level, message = logging.ERROR, "request.failed"
-        elif exchange.cancelled:
+        elif exchange.cancelled and exchange.status_code < 500:
             level, message = logging.WARNING, "request.cancelled"
         elif disconnected_at is not None:
             level, message = logging.WARNING, "request.client_disconnected"
@@ -452,6 +485,8 @@ class RequestLoggingMiddleware:
             report_metric("websocket.messages", session.accepted_route, "sent")
         elif message_type == "websocket.close":
             session.close_code = int(message.get("code") or 1000)
+        elif message_type == "websocket.http.response.start":
+            session.close_code = int(message.get("status", 403))  # rejected with a response
 
     def _finalize_session(self, session: _Session) -> None:
         if session.accepted:
@@ -609,47 +644,68 @@ def _finish_all(unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]]) ->
         middleware._finish(exchange)
 
 
-class ErrorResponseObserver:
-    """Completes the requests that failed without a response in
-    ``RequestLoggingMiddleware``.
+class ResponseObserver:
+    """Completes the requests that something outside ``RequestLoggingMiddleware`` answers.
 
-    What answers them is outside that middleware: ``ServerErrorMiddleware``, always
-    outermost, or an added one that catches the exception. So this wraps the whole
-    stack, for the request ID, log line and metrics to match what the client got.
+    That is ``ServerErrorMiddleware``, always outermost, after an exception, or a
+    middleware added later: one that catches the exception, or one that answers by itself,
+    as CORS, authentication and timeout middleware do. So this wraps the whole stack, for
+    the request ID, log line and metrics to match what the client got.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
+    app: ASGIApp
+    middleware: RequestLoggingMiddleware
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]] = []
-        scope[_UNANSWERED_KEY] = unanswered
+        answer = scope[_ANSWER_KEY] = _Answer(start=time.perf_counter())
 
         async def observed_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                answer.status_code = int(message.get("status", 500))
+                if answer.exchange is None:
+                    self._begin_late(scope, answer)
+                elif not answer.exchange.has_response:
+                    # The endpoint is still busy, so this comes from a timeout middleware.
+                    message = self.middleware._with_request_id(message, answer.exchange)
             forward = send
-            for middleware, exchange in unanswered:
+            for middleware, exchange in answer.unanswered:
                 forward = partial(middleware._send, exchange, forward)
             await forward(message)
 
         try:
             await self.app(scope, receive, observed_send)
+        except Exception as exc:
+            for _, exchange in answer.unanswered:
+                if exchange.error is None:
+                    exchange.error, exchange.traceback = exc, exc.__traceback__
+            raise
         finally:
-            _finish_all(unanswered)
+            _finish_all(answer.unanswered)
+
+    def _begin_late(self, scope: Scope, answer: _Answer) -> None:
+        """Observe a request from its response on, as nothing before that passed it on."""
+        context = copy_context()
+        exchange = answer.exchange = context.run(self.middleware._begin, scope, answer.start)
+        exchange.context = context
+        answer.unanswered.append((self.middleware, exchange))
 
 
-def install_error_response_observer(app: Starlette) -> None:
-    """Wrap the middleware stack that *app* builds in an ``ErrorResponseObserver``."""
+def install_response_observer(app: Starlette) -> ResponseObserver:
+    """Wrap the middleware stack that *app* builds in a ``ResponseObserver``."""
     build_stack = app.build_middleware_stack
+    observer = ResponseObserver()
 
     def build_middleware_stack() -> ASGIApp:
+        observer.app = build_stack()
         # OpenTelemetry's instrumentation skips an app whose outermost middleware
         # isn't a ServerErrorMiddleware, so keep it one.
-        return ServerErrorMiddleware(ErrorResponseObserver(build_stack()))
+        return ServerErrorMiddleware(observer)
 
     app.build_middleware_stack = build_middleware_stack  # type: ignore[method-assign]
+    return observer
 
 
-__all__ = ["RequestLoggingMiddleware", "install_error_response_observer"]
+__all__ = ["RequestLoggingMiddleware", "install_response_observer"]

@@ -48,8 +48,8 @@ def test_restart_in_child_ignores_locks_held_at_fork():
         child.join(timeout=2)
 
         assert not child.is_alive()
-        assert not _LOG_QUEUE_TELEMETRY._lock.locked()
-        assert not breaker._lock.locked()
+        assert _LOG_QUEUE_TELEMETRY._lock is not held[1]
+        assert breaker._lock is not held[2]
     finally:
         for lock in held:
             lock.release()

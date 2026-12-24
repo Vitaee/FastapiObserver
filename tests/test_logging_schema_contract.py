@@ -12,7 +12,12 @@ import pytest
 from fastapiobserver import ObservabilitySettings, SecurityPolicy
 from fastapiobserver.logging import LOG_SCHEMA_VERSION
 from fastapiobserver import __version__ as package_version
-from fastapiobserver.logging import StructuredJsonFormatter, flush_logging, shutdown_logging
+from fastapiobserver.logging import (
+    StructuredJsonFormatter,
+    flush_logging,
+    get_sink_circuit_breaker_stats,
+    shutdown_logging,
+)
 from fastapiobserver.plugins import register_log_filter
 from fastapiobserver.request_context import set_request_id, set_user_context
 from tests.helpers import capture_logs
@@ -274,7 +279,7 @@ def _logged_event_value(value: object) -> object:
     ("value", "logged"),
     [
         (Decimal("19.99"), "19.99"),
-        ({"a"}, "{'a'}"),
+        ({"a"}, ["a"]),
         (b"abc", "b'abc'"),
         (Path("/tmp/x"), "/tmp/x"),
         (2**70, 2**70),
@@ -284,3 +289,31 @@ def _logged_event_value(value: object) -> object:
 )
 def test_values_that_json_does_not_have_are_still_written(value: object, logged: object) -> None:
     assert _logged_event_value(value) == logged
+
+
+class Unprintable(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+    __repr__ = __str__
+
+
+def test_data_that_cannot_be_written_does_not_cost_the_line_or_stop_the_output() -> None:
+    collector = capture_logs()
+    log = logging.getLogger("tests")
+
+    for _ in range(3):  # five failures in a row would open the circuit breaker
+        log.info("value", extra={"event": {"a": 1, "user": Unprintable()}})
+        log.info("number", extra={"event": {"huge": 10**5000}})
+        try:
+            raise Unprintable
+        except Unprintable:
+            log.exception("exception")
+    assert flush_logging()
+
+    lines = collector.payloads
+    assert [line["message"] for line in lines] == ["value", "number", "exception"] * 3
+    assert lines[0]["event"] == {"a": 1, "user": "<unprintable Unprintable object>"}
+    assert lines[1]["event"] == {"log_format_error": "ValueError"}
+    assert lines[2]["error"]["message"] == "<unprintable Unprintable object>"
+    assert get_sink_circuit_breaker_stats()["collector"]["failures_total"] == 0

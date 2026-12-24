@@ -621,6 +621,18 @@ def test_a_connection_held_idle_is_reported_by_route() -> None:
         session.execute(sqlalchemy.text("SELECT 1"))
         return {}
 
+    @app.get("/locked")
+    def locked(session: Session = Depends(get_session)) -> dict[str, str]:
+        def time_out() -> None:
+            time.sleep(0.12)
+            raise RuntimeError("lock wait timeout")
+
+        driver_connection = session.connection().connection.driver_connection
+        driver_connection.create_function("locked_table", 0, time_out)
+        with pytest.raises(sqlalchemy.exc.OperationalError):
+            session.execute(sqlalchemy.text("SELECT locked_table()"))
+        return {}
+
     settings = ObservabilitySettings()
     install_observability(app, settings, metrics_enabled=True, db_engine=engine)
     before = _counter("fastapiobserver_db_connection_held_idle_total", route="/report")
@@ -629,11 +641,12 @@ def test_a_connection_held_idle_is_reported_by_route() -> None:
     client.get("/report")
     client.get("/report")
     client.get("/quick")
+    client.get("/locked")  # the database was busy, not idle
     shutdown_logging()
 
     lines = [p["event"] for p in collector.payloads if p["message"] == "request.completed"]
     assert [line.get("diagnostics") for line in lines] == [
-        ["db.connection_held_idle"], ["db.connection_held_idle"], None,
+        ["db.connection_held_idle"], ["db.connection_held_idle"], None, None,
     ]
     warnings = [p for p in collector.payloads if p["message"] == "db.connection_held_idle"]
     [warning] = [p["event"] for p in warnings]

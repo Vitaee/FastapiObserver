@@ -4,15 +4,24 @@ import hmac
 import json
 import re
 import secrets
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import ItemsView, Mapping, ValuesView
+from dataclasses import fields, is_dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
+from pydantic import BaseModel
+
+from ..utils import safe_str
 from .normalize import _normalize_key, _normalize_media_type
 from .policy import _DROP, SecurityPolicy
 
 MAX_SANITIZE_DEPTH = 32
-_SCALAR_TYPES = frozenset({str, int, float, bool})
+_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+# Named, since other collections can be huge once written out: range(10**9), a NumPy array.
+_SEQUENCE_TYPES = (list, tuple, set, frozenset, deque, ValuesView)
+_MAPPING_TYPES = (dict, Mapping)  # dict is one too, but is found faster by its own type
+_CONTAINER_TYPES = (*_MAPPING_TYPES, *_SEQUENCE_TYPES)
 _PROCESS_KEY = secrets.token_bytes(32)  # for policies without a hash_key
 # The user and password in a URL such as postgresql://user:password@host, which
 # connection errors repeat in their message. Neither part can hold whitespace,
@@ -124,7 +133,7 @@ def _redact_value(value: Any, policy: SecurityPolicy) -> Any:
         key = policy.hash_key.get_secret_value().encode() if policy.hash_key else _PROCESS_KEY
         # JSON permits escaped unpaired surrogates; hashing them must not fail
         # request finalization. Valid Unicode keeps its existing byte encoding.
-        encoded = str(value).encode("utf-8", errors="surrogatepass")
+        encoded = safe_str(value).encode("utf-8", errors="surrogatepass")
         digest = hmac.new(key, encoded, hashlib.sha256).hexdigest()
         return f"hmac-sha256:{digest}"
     return policy.mask_text
@@ -138,7 +147,7 @@ def redact_body(body: str, policy: SecurityPolicy) -> str:
     """
     if policy.redaction_mode == "drop":
         policy = policy.model_copy(update={"redaction_mode": "mask"})
-    sensitive_fields, sensitive_headers, header_allowlist, _ = _policy_key_sets(policy)
+    redactor = _Redactor(policy)
     try:
         value = json.loads(body)
     except (ValueError, RecursionError):
@@ -154,23 +163,14 @@ def redact_body(body: str, policy: SecurityPolicy) -> str:
                 (
                     key,
                     _redact_value(value, policy)
-                    if sensitive_fields[key]
+                    if redactor.sensitive_fields[key]
                     else value,
                 )
                 for key, value in pairs
             ],
             safe="*",
         )
-    sanitized = _sanitize_value(
-        value,
-        policy,
-        sensitive_fields,
-        sensitive_headers,
-        parent_is_headers=False,
-        depth=0,
-        header_allowlist=header_allowlist,
-        event_key_allowlist=None,
-    )
+    sanitized = redactor.redact(value, depth=0)
     return json.dumps(sanitized, separators=(",", ":"))
 
 
@@ -189,140 +189,114 @@ def redact_error_text(text: str) -> str:
 
 def sanitize_event(data: dict[str, Any], policy: SecurityPolicy) -> dict[str, Any]:
     """*data* redacted, keeping only the event-key allowlist's keys, if there is one."""
-    return _sanitize(data, policy, apply_event_key_allowlist=True)
+    return _Redactor(policy, keep_only_event_keys=True).redact_mapping(data)
 
 
 def sanitize_record(data: dict[str, Any], policy: SecurityPolicy) -> dict[str, Any]:
     """A log record's fields redacted as by :func:`sanitize_event`, with the
     event-key allowlist applied to their ``event`` only: the record's own fields,
     such as ``timestamp`` and ``request_id``, aren't event keys."""
-    sanitized = _sanitize(data, policy, apply_event_key_allowlist=False)
+    sanitized = _Redactor(policy).redact_mapping(data)
     event = data.get("event")
     if policy.event_key_allowlist is not None and isinstance(event, dict) and "event" in sanitized:
         sanitized["event"] = sanitize_event(event, policy)
     return sanitized
 
 
-def _sanitize(
-    data: Mapping[str, Any], policy: SecurityPolicy, *, apply_event_key_allowlist: bool
-) -> dict[str, Any]:
-    sensitive_fields, sensitive_headers, header_allowlist, event_key_allowlist = (
-        _policy_key_sets(policy)
-    )
-    return _sanitize_mapping(
-        data,
-        policy,
-        sensitive_fields,
-        sensitive_headers,
-        parent_is_headers=False,
-        depth=0,
-        header_allowlist=header_allowlist,
-        event_key_allowlist=event_key_allowlist if apply_event_key_allowlist else None,
+class _Redactor:
+    """Copies one event or body, with the values that *policy* protects redacted."""
+
+    __slots__ = (
+        "policy", "sensitive_fields", "sensitive_headers", "header_allowlist", "event_keys",
+        "_open",
     )
 
-
-def _sanitize_mapping(
-    data: Mapping[str, Any],
-    policy: SecurityPolicy,
-    sensitive_fields: _SensitiveNames,
-    sensitive_headers: _SensitiveNames,
-    parent_is_headers: bool,
-    depth: int,
-    header_allowlist: frozenset[str] | None,
-    event_key_allowlist: frozenset[str] | None,
-) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in data.items():
-        name = str(key)
-        normalized_key = _normalize_key(name)
-
-        if parent_is_headers and header_allowlist is not None:
-            if normalized_key not in header_allowlist:
-                continue
-        if depth == 0 and event_key_allowlist is not None:
-            if normalized_key not in event_key_allowlist:
-                continue
-
-        should_redact = sensitive_fields[name] or (
-            parent_is_headers and sensitive_headers[name]
+    def __init__(self, policy: SecurityPolicy, *, keep_only_event_keys: bool = False) -> None:
+        self.policy = policy
+        self.sensitive_fields, self.sensitive_headers, self.header_allowlist, event_keys = (
+            _policy_key_sets(policy)
         )
+        self.event_keys = event_keys if keep_only_event_keys else None
+        self._open: set[int] = set()  # IDs of the objects that the current value is inside
 
-        if should_redact:
-            redacted = _redact_value(value, policy)
-            if redacted is not _DROP:
-                out[str(key)] = redacted
-            continue
+    def redact_mapping(
+        self, data: Mapping[Any, Any], *, is_headers: bool = False, depth: int = 0
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in data.items():
+            # A StrEnum-like key by its value, as JSON writes it, not as "Field.PASSWORD".
+            name = str.__str__(key) if isinstance(key, str) else safe_str(key)
+            normalized_key = _normalize_key(name)
 
-        if value is None or type(value) in _SCALAR_TYPES:
-            out[str(key)] = value
-            continue
+            if is_headers and self.header_allowlist is not None:
+                if normalized_key not in self.header_allowlist:
+                    continue
+            if depth == 0 and self.event_keys is not None:
+                if normalized_key not in self.event_keys:
+                    continue
 
-        out[str(key)] = _sanitize_value(
-            value,
-            policy,
-            sensitive_fields,
-            sensitive_headers,
-            parent_is_headers=normalized_key == "headers",
-            depth=depth + 1,
-            header_allowlist=header_allowlist,
-            event_key_allowlist=event_key_allowlist,
-        )
-    return out
+            if self.sensitive_fields[name] or (is_headers and self.sensitive_headers[name]):
+                redacted = _redact_value(value, self.policy)
+                if redacted is not _DROP:
+                    out[name] = redacted
+            elif type(value) in _SCALAR_TYPES:
+                out[name] = value
+            else:
+                out[name] = self.redact(
+                    value, is_headers=normalized_key == "headers", depth=depth + 1
+                )
+        return out
+
+    def redact(self, value: Any, *, is_headers: bool = False, depth: int) -> Any:
+        if type(value) in _SCALAR_TYPES:
+            return value
+        identity = id(value)
+        if identity in self._open:
+            return "<circular reference>"
+        if type(value) not in (dict, list):  # the common ones, which need no closer look
+            value = _with_field_names(value)
+        if not isinstance(value, _CONTAINER_TYPES):
+            return value
+        if depth > MAX_SANITIZE_DEPTH:
+            # Too deep to inspect: mask rather than pass unchecked data through.
+            return self.policy.mask_text
+        self._open.add(identity)
+        try:
+            if isinstance(value, _MAPPING_TYPES):
+                return self.redact_mapping(value, is_headers=is_headers, depth=depth)
+            items = [self.redact(item, depth=depth + 1) for item in value]
+            return tuple(items) if isinstance(value, tuple) else items
+        finally:
+            self._open.discard(identity)
 
 
-def _sanitize_value(
-    value: Any,
-    policy: SecurityPolicy,
-    sensitive_fields: _SensitiveNames,
-    sensitive_headers: _SensitiveNames,
-    parent_is_headers: bool,
-    depth: int,
-    header_allowlist: frozenset[str] | None,
-    event_key_allowlist: frozenset[str] | None,
-) -> Any:
-    if depth > MAX_SANITIZE_DEPTH and isinstance(value, (Mapping, list, tuple)):
-        # Too deep to inspect: mask rather than pass unchecked data through.
-        return policy.mask_text
-    if isinstance(value, Mapping):
-        # _sanitize_mapping already converts keys while building the safe copy.
-        return _sanitize_mapping(
-            value,
-            policy,
-            sensitive_fields,
-            sensitive_headers,
-            parent_is_headers,
-            depth,
-            header_allowlist,
-            event_key_allowlist,
-        )
-    if isinstance(value, list):
-        return [
-            _sanitize_value(
-                item,
-                policy,
-                sensitive_fields,
-                sensitive_headers,
-                parent_is_headers=False,
-                depth=depth + 1,
-                header_allowlist=header_allowlist,
-                event_key_allowlist=event_key_allowlist,
-            )
-            for item in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            _sanitize_value(
-                item,
-                policy,
-                sensitive_fields,
-                sensitive_headers,
-                parent_is_headers=False,
-                depth=depth + 1,
-                header_allowlist=header_allowlist,
-                event_key_allowlist=event_key_allowlist,
-            )
-            for item in value
-        )
+def _with_field_names(value: Any) -> Any:
+    """A model, dataclass, named tuple or database row as a mapping, an exception as its
+    redacted text, or *value* itself.
+
+    Text such as ``User(password='...')`` hides the field names that redaction goes by.
+    Fields that the object leaves out of its own ``repr()`` are left out here too.
+    """
+    if isinstance(value, BaseException):
+        return redact_error_text(safe_str(value))
+    try:
+        if isinstance(value, BaseModel):
+            return {str(name): field for name, field in value.__repr_args__()}
+        if is_dataclass(value) and not isinstance(value, type):
+            # Reading an attribute that a SQLAlchemy model hasn't loaded would query the
+            # database, from the log thread.
+            loaded = getattr(value, "__dict__", {})
+            return {
+                field.name: getattr(value, field.name)
+                for field in fields(value)
+                if field.repr and (field.name in loaded or "_sa_instance_state" not in loaded)
+            }
+        if hasattr(type(value), "_asdict"):  # a named tuple or a SQLAlchemy row
+            return value._asdict()
+        if isinstance(value, ItemsView):
+            return dict(value)
+    except Exception:
+        return f"<unprintable {type(value).__name__} object>"
     return value
 
 

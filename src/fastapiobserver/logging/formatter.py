@@ -15,7 +15,8 @@ from ..plugins import apply_log_enrichers
 from ..request_context import get_request_id, get_span_id, get_trace_id, get_user_context
 from ..security import SecurityPolicy, sanitize_record
 from ..security.redaction import redact_error_text
-from .queueing import MAX_MESSAGE_CHARS
+from ..utils import safe_str
+from .queueing import MAX_MESSAGE_CHARS, format_message
 from .volume import count_log_bytes
 
 LOG_SCHEMA_VERSION = "1.0.0"
@@ -61,7 +62,7 @@ class StructuredJsonFormatter(logging.Formatter):
             "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": format_message(record),
             "app_name": self.settings.app_name,
             "service": self.settings.service,
             "environment": self.settings.environment,
@@ -87,6 +88,19 @@ class StructuredJsonFormatter(logging.Formatter):
         if user_context:
             payload["user_context"] = user_context
 
+        try:
+            line = _json_dumps(self._complete(dict(payload), record))
+        except Exception as error:
+            # The line without what couldn't be written. Raising here would lose it, and
+            # after a few such lines the circuit breaker would stop the whole output.
+            payload.pop("user_context", None)
+            payload["event"] = {"log_format_error": type(error).__name__}
+            line = _json_dumps(sanitize_record(payload, self.security_policy))
+        count_log_bytes(record, line)
+        return line
+
+    def _complete(self, payload: dict[str, Any], record: logging.LogRecord) -> dict[str, Any]:
+        """*payload* with the application's data, enriched and redacted."""
         event = getattr(record, "event", None)
         if isinstance(event, dict):
             payload["event"] = event
@@ -94,22 +108,12 @@ class StructuredJsonFormatter(logging.Formatter):
         if record.exc_info:
             payload["error"] = _build_structured_error(record, self)
 
-        if getattr(record, "_skip_enrichers", False):
-            enriched_payload = payload
-        else:
-            candidate_payload = self._enrich_event(dict(payload))
-            if isinstance(candidate_payload, Mapping):
-                enriched_payload = _as_dict(candidate_payload)
-            else:
-                enriched_payload = payload
-        sanitized_candidate = self._sanitize_payload(enriched_payload, self.security_policy)
-        if isinstance(sanitized_candidate, Mapping):
-            sanitized_payload = _as_dict(sanitized_candidate)
-        else:
-            sanitized_payload = enriched_payload
-        line = _json_dumps(sanitized_payload)
-        count_log_bytes(record, line)
-        return line
+        if not getattr(record, "_skip_enrichers", False):
+            enriched = self._enrich_event(dict(payload))
+            if isinstance(enriched, Mapping):
+                payload = _as_dict(enriched)
+        sanitized = self._sanitize_payload(payload, self.security_policy)
+        return _as_dict(sanitized) if isinstance(sanitized, Mapping) else payload
 
 
 def _as_dict(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -119,10 +123,10 @@ def _as_dict(value: Mapping[str, Any]) -> dict[str, Any]:
 
 def _json_dumps(payload: dict[str, Any]) -> str:
     try:
-        return json.dumps(payload, default=str, allow_nan=False)
+        return json.dumps(payload, default=safe_str, allow_nan=False)
     except ValueError:
         # JSON has no NaN or Infinity, and log stores reject a line that holds one.
-        line = json.dumps(payload, default=str)
+        line = json.dumps(payload, default=safe_str)
         return json.dumps(json.loads(line, parse_constant=lambda _: None))
 
 
@@ -145,7 +149,7 @@ def _build_structured_error(
     error_type = exc_type.__name__ if exc_type is not None else "Exception"
     return {
         "type": error_type,
-        "message": _error_text(str(exc_value)) if exc_value is not None else "",
+        "message": _error_text(safe_str(exc_value)) if exc_value is not None else "",
         "stacktrace": _error_text(formatter.formatException(exc_info)),
         "fingerprint": _generate_error_fingerprint(error_type, exc_tb),
     }

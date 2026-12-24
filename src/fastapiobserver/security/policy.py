@@ -202,9 +202,7 @@ class SecurityPolicy(EnvLoadable, BaseModel):
                 names = (*getattr(base, field_name), *overrides[field_name])
                 overrides[field_name] = tuple(dict.fromkeys(names))
 
-        if not overrides:
-            return base
-        return base.model_copy(update=overrides)
+        return cls(**{**dict(base), **overrides})
 
     @classmethod
     def _env_settings_class(cls) -> type[BaseSettings]:

@@ -44,7 +44,9 @@ def count_queries(engine: Any) -> None:
         pool = getattr(engine, "pool", None)
         if pool is not None:
             for pool_event, pool_callback in _POOL_HOOKS:
-                if not event.contains(pool, pool_event, pool_callback):
+                # event.contains() goes by the pool's address. Engine.dispose() moves the
+                # hooks to a new pool and keeps the old address, which Python can reuse.
+                if pool_callback not in getattr(pool.dispatch, pool_event):
                     event.listen(pool, pool_event, pool_callback)
         from sqlalchemy.orm import Session
 

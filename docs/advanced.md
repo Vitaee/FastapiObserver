@@ -7,14 +7,15 @@ Runnable examples are listed in
 
 ### Middleware ordering for body capture
 
-If body capture is enabled, install observability before other middleware:
+If response bodies are logged, install observability before middleware that changes them.
+After it, the log has the compressed body, which can't be read or redacted, so it is `***`:
 
 ```python
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapiobserver import SecurityPolicy, install_observability
 
-install_observability(app, settings, security_policy=SecurityPolicy(log_request_body=True))
-app.add_middleware(CORSMiddleware, allow_origins=["*"])
+install_observability(app, settings, security_policy=SecurityPolicy(log_response_body=True))
+app.add_middleware(GZipMiddleware)
 ```
 
 ### Bounded queue and overflow policy
@@ -141,6 +142,6 @@ Use `observability_lifespan(app)` directly only when calling `setup_logging()`
 without `install_observability()`, which already wraps the app's lifespan in it.
 What it does at shutdown is described under [the log pipeline](architecture.md#the-log-pipeline).
 
-If your service uses `loguru`, route its records into the same pipeline via `install_loguru_bridge()`; see [`loguru.md`](loguru.md).
+If your service uses `loguru`, route its records into the same pipeline via `install_loguru_bridge()`, and remove the handler with which Loguru writes unmasked lines to stderr; see [`loguru.md`](loguru.md).
 
 For the runtime stress harness, see [contributing](contributing.md#runtime-stress-validation).

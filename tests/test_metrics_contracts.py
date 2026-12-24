@@ -64,6 +64,19 @@ print(client.get("/metrics").text)
     assert re.findall(bucket, result.stdout, re.M) == ["0.5", "30.0", "+Inf"], result.stderr
 
 
+def test_metrics_registered_by_another_library_are_named_in_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("prometheus_client")
+    from fastapiobserver.metrics import PrometheusMetricsBackend
+
+    PrometheusMetricsBackend(service="a", environment="test")
+    monkeypatch.setattr(PrometheusMetricsBackend, "_REQUEST_COUNT", None)
+
+    with pytest.raises(RuntimeError, match="http_requests_total.*OBS_METRICS_ENABLED=false"):
+        PrometheusMetricsBackend(service="b", environment="test")
+
+
 def test_a_custom_backend_gets_the_latency_buckets_only_when_they_are_set() -> None:
     from fastapiobserver.metrics import (
         build_metrics_backend,

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Callable, Iterable, MutableMapping
 from typing import TYPE_CHECKING, Any
 
+from ..security import TrustedProxyPolicy
 from .native import native_telemetry_config
+from .parents import ignore_untrusted_parent
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -60,17 +62,35 @@ def build_excluded_urls_csv(settings: ObservabilitySettings) -> str | None:
 class NativeExclusions:
     """FastAPI's native ``exclude`` hook, with the URL patterns OpenTelemetry's
     instrumentation uses: *csv*, or its environment variables when *csv* is None.
+    *also* is the application's own hook.
     """
 
-    def __init__(self, csv: str | None) -> None:
+    def __init__(
+        self,
+        csv: str | None,
+        trusted_proxy_policy: TrustedProxyPolicy,
+        *,
+        also: Callable[[MutableMapping[str, Any]], bool] | None = None,
+    ) -> None:
         from opentelemetry.util.http import get_excluded_urls, parse_excluded_urls
 
         self.excluded_urls = (
             parse_excluded_urls(csv) if csv is not None else get_excluded_urls("FASTAPI")
         )
+        self.trusted_proxy_policy = trusted_proxy_policy
+        self.also = also
 
     def __call__(self, scope: MutableMapping[str, Any]) -> bool:
-        return bool(self.excluded_urls.url_disabled(scope.get("path", "")))
+        # FastAPI calls this just before it reads the caller's trace from the headers.
+        ignore_untrusted_parent(scope, self.trusted_proxy_policy)
+        path = scope.get("path", "")
+        # With ``uvicorn --root-path /api``, the path of /health is /api/health.
+        own_path = path.removeprefix(scope.get("root_path", ""))
+        return (
+            self.excluded_urls.url_disabled(path)
+            or self.excluded_urls.url_disabled(own_path)
+            or (self.also is not None and self.also(scope))
+        )
 
 
 def update_otel_middleware_exclusions(

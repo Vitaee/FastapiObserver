@@ -23,6 +23,14 @@ _DYNAMIC_SEGMENT_RE = re.compile(
 TEnvLoadable = TypeVar("TEnvLoadable", bound="EnvLoadable")
 
 
+def safe_str(value: object) -> str:
+    """``str(value)``, or a placeholder if that fails, as it does for a detached ORM model."""
+    try:
+        return str(value)
+    except Exception:
+        return f"<unprintable {type(value).__name__} object>"
+
+
 def collapse_dynamic_segments(path: str) -> str:
     """Replace dynamic path segments with ``/:id`` to control label cardinality."""
     return _DYNAMIC_SEGMENT_RE.sub("/:id", path)

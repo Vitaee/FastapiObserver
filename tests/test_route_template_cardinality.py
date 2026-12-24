@@ -31,6 +31,45 @@ def test_request_line_contains_the_full_route_template(caplog):
     assert "http.route" not in records[1]
 
 
+def test_mounted_files_are_labelled_with_their_mount(caplog, tmp_path):
+    import logging
+
+    from starlette.staticfiles import StaticFiles
+
+    (tmp_path / "app.css").touch()
+    app = FastAPI()
+    app.mount("/static", StaticFiles(directory=tmp_path))
+
+    @app.get("/{page}")
+    async def page(page: str):
+        return {}
+
+    install_observability(app, metrics_enabled=False, configure_logging=False)
+    with caplog.at_level(logging.INFO, logger="fastapiobserver.middleware"):
+        assert TestClient(app).get("/static/app.css").status_code == 200
+
+    [record] = [r for r in caplog.records if r.msg == "request.completed"]
+    assert record.event["http.route"] == "/static"
+
+
+def test_numbers_in_a_template_are_kept():
+    pytest.importorskip("prometheus_client")
+    app = FastAPI()
+    for version in (1, 2):
+        app.add_api_route(f"/api/{version}/users", lambda: {})
+    install_observability(app, ObservabilitySettings(service="numbers"), metrics_enabled=True)
+    client = TestClient(app)
+    client.get("/api/1/users")
+    client.get("/api/2/users")
+
+    counts = [
+        line for line in client.get("/metrics").text.splitlines()
+        if line.startswith("http_requests_total") and 'service="numbers"' in line
+    ]
+    assert ['path="/api/1/users"' in line for line in counts] == [True, False]
+    assert ['path="/api/2/users"' in line for line in counts] == [False, True]
+
+
 def test_plain_route_resolution_is_reused_after_response_completion():
     from starlette.responses import PlainTextResponse
     from starlette.routing import Route

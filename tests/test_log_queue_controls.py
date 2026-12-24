@@ -2,17 +2,23 @@ from __future__ import annotations
 
 import logging
 import queue
+import threading
+import time
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from fastapiobserver import ObservabilitySettings
+from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver.logging import (
     LogQueueTelemetry,
     OverflowPolicyQueueHandler,
     flush_logging,
+    setup_logging,
     state,
 )
-from tests.helpers import capture_logs
+from fastapiobserver.logging.queueing import format_message
+from tests.helpers import Collector, capture_logs
 
 
 @pytest.mark.parametrize(
@@ -117,6 +123,116 @@ def test_prepare_freezes_arguments_and_passes_other_records_through() -> None:
     items.append("b")  # changed after the call, before the listener formats it
     assert prepared is not with_args
     assert (prepared.getMessage(), prepared.args) == ("items ['a']", None)
+
+
+def test_lines_hold_the_values_that_an_event_had_when_it_was_logged() -> None:
+    collector = capture_logs()
+    step: dict[str, object] = {"number": 1, "items": [{"id": "a"}]}
+    step["self"] = step  # a loop, which must not be followed forever
+
+    listener = state._QUEUE_LISTENER
+    assert listener is not None
+    listener.pause_for_fork()  # the listener falls behind
+    logging.getLogger("tests").info("step", extra={"event": step})
+    step["number"] = 2
+    step["items"][0]["id"] = "b"  # type: ignore[index]
+    listener.resume_after_fork()
+    assert flush_logging()
+
+    event = collector.payloads[0]["event"]
+    assert (event["number"], event["items"]) == (1, [{"id": "a"}])
+
+
+def test_held_lines_hold_the_values_that_they_were_logged_with() -> None:
+    app = FastAPI()
+    collector = Collector()
+
+    @app.get("/checkout")
+    def checkout() -> None:
+        cart = ["book"]
+        event = {"step": 1}
+        logging.getLogger("tests").debug("cart %s", cart, extra={"event": event})
+        cart.clear()
+        event["step"] = 2
+        raise RuntimeError("payment failed")
+
+    settings = ObservabilitySettings(log_level_on_error="DEBUG")
+    install_observability(app, settings)
+    setup_logging(settings, logs_mode="otlp", extra_handlers=[collector])
+    TestClient(app, raise_server_exceptions=False).get("/checkout")
+    assert flush_logging()
+
+    [line] = [line for line in collector.payloads if line["logger"] == "tests"]
+    assert (line["message"], line["event"]) == ("cart ['book']", {"step": 1})
+
+
+def test_a_failing_output_does_not_end_logging_without_the_circuit_breaker(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class BrokenSink(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            raise ConnectionError("S3CRET")
+
+    collector = Collector()
+    setup_logging(
+        ObservabilitySettings(sink_circuit_breaker_enabled=False),
+        logs_mode="otlp",
+        extra_handlers=[BrokenSink(), collector],
+    )
+    logging.getLogger("tests").info("first")
+    logging.getLogger("tests").info("second")
+
+    assert flush_logging()
+    assert [line["message"] for line in collector.payloads] == ["first", "second"]
+    errors = capsys.readouterr().err
+    assert "BrokenSink" in errors and "S3CRET" not in errors
+
+
+def test_a_full_queue_drops_records_but_not_the_marker_that_a_flush_waits_for() -> None:
+    capture_logs(ObservabilitySettings(log_queue_max_size=2))
+    listener = state._QUEUE_LISTENER
+    assert listener is not None
+    flushed: list[bool] = []
+
+    listener.pause_for_fork()  # the listener falls behind
+    logging.getLogger("tests").info("taken by the listener")
+    while listener.queue.qsize():  # type: ignore[attr-defined]
+        time.sleep(0.001)
+    flush = threading.Thread(target=lambda: flushed.append(flush_logging(5)))
+    flush.start()
+    while not listener.queue.qsize():  # type: ignore[attr-defined]
+        time.sleep(0.001)
+    for number in range(5):
+        logging.getLogger("tests").info("line %d", number)
+    listener.resume_after_fork()
+    flush.join()
+
+    assert flushed == [True]
+
+
+def test_threads_that_wait_for_room_in_the_queue_wait_side_by_side() -> None:
+    handler = OverflowPolicyQueueHandler(
+        queue.Queue(maxsize=1),
+        overflow_policy="block",
+        block_timeout_seconds=0.3,
+        telemetry=LogQueueTelemetry(),
+    )
+    record = logging.makeLogRecord({"msg": "line"})
+    handler.handle(record)
+
+    threads = [threading.Thread(target=handler.handle, args=(record,)) for _ in range(8)]
+    started = time.monotonic()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert time.monotonic() - started < 1.2  # one after the other, it takes 2.4 s
+
+
+def test_a_message_that_does_not_fit_its_arguments_is_still_logged() -> None:
+    record = logging.LogRecord("tests", logging.INFO, __file__, 1, "paid %s of %s", ("1",), None)
+    assert format_message(record) == "paid %s of %s [arguments not formatted: TypeError]"
 
 
 @pytest.mark.parametrize(

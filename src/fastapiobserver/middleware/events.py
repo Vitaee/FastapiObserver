@@ -10,6 +10,7 @@ from ..request_context import UNMATCHED_ROUTE, RequestState, get_request_state, 
 from ..routes import iter_routes
 from ..security import SecurityPolicy
 from ..security.redaction import redact_body, redact_error_text
+from ..utils import safe_str
 
 
 def _sanitize_exception_message(msg: str, *, max_length: int = 512) -> str:
@@ -55,7 +56,7 @@ class _RequestEventBuilder:
             event["response_body"] = redact_body(response_body, self.policy)
         if exception is not None:
             event["exception_class"] = exception.__class__.__name__
-            event["exception_message"] = _sanitize_exception_message(str(exception))
+            event["exception_message"] = _sanitize_exception_message(safe_str(exception))
         # Redacted with the rest of the line where it's written or exported
         # (decision record 0004), on the log thread instead of the request's.
         return event
@@ -100,9 +101,11 @@ def _resolve_route_template(scope: Scope) -> str:
     if template:
         return template
     routes = getattr(scope.get("app"), "routes", ()) if scope.get("endpoint") is not None else ()
+    # A mount shortens the path that routes see. These are the routes outside it.
+    outer_scope = {**scope, "root_path": scope.get("app_root_path", scope.get("root_path", ""))}
     for route in iter_routes(routes):
         path = getattr(route, "path", None)
-        if path and route.matches(scope)[0] is not Match.NONE:
+        if path and route.matches(outer_scope)[0] is not Match.NONE:
             return str(path)
     return UNMATCHED_ROUTE
 

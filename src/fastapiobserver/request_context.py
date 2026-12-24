@@ -46,7 +46,9 @@ _user_context_var: ContextVar[dict[str, Any] | None] = ContextVar(
 _request_state_var: ContextVar[RequestState | None] = ContextVar(
     "request_state", default=None
 )
-_CALLS_LOCK = threading.Lock()
+# Reentrant, because garbage collection can start while a thread holds it, and returning
+# the connection of a database session that was never closed ends in on_db_checkin().
+_CALLS_LOCK = threading.RLock()
 
 # Requests that matched no route share this label, so scanners can't add one per URL.
 UNMATCHED_ROUTE = "<unmatched>"
@@ -381,7 +383,8 @@ class RequestState:
             if self.closed or self.sql is None:
                 return None
             held = self.sql.conn_held_seconds
-            db_seconds = self.calls.get("db", (0.0, 0.0))[1]
+            # A failed query, such as one that waited for a lock, isn't in the calls' time.
+            db_seconds = self.calls.get("db", (0.0, 0.0))[1] + self.sql.failed_seconds
             long_hold = held >= db_seconds * 10.0
             details: dict[str, str | int]
             if self.conn_held_during_http is not None and (
@@ -517,18 +520,25 @@ class RequestState:
                 self.http_span_ids.add(span_id)
 
 
-def route_template(scope: Mapping[str, Any]) -> str | None:
-    """The matched route's template, such as ``/users/{user_id}``, once routing has run.
+def matched_route(scope: Mapping[str, Any]) -> Any:
+    """The route that answers the request, once routing has run.
 
-    Since FastAPI 0.137, ``scope["route"].path`` leaves out prefixes given to
-    ``include_router()`` and those of outer routers. FastAPI keeps the full
-    template in its effective route context, set for routes in included routers.
+    Since FastAPI 0.137, ``scope["route"]`` leaves out what ``include_router()`` and outer
+    routers add, such as their prefixes and dependencies. FastAPI keeps the complete one as
+    its effective route context, for routes in included routers.
     """
     fastapi_scope = scope.get("fastapi")
     context = (
         fastapi_scope.get("effective_route_context") if isinstance(fastapi_scope, dict) else None
     )
-    template = getattr(context, "path", None) or getattr(scope.get("route"), "path", None)
+    return context or scope.get("route")
+
+
+def route_template(scope: Mapping[str, Any]) -> str | None:
+    """The matched route's template, such as ``/users/{user_id}``, once routing has run."""
+    template = getattr(matched_route(scope), "path", None) or getattr(
+        scope.get("route"), "path", None
+    )
     return template if isinstance(template, str) and template else None
 
 

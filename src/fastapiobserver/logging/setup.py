@@ -6,6 +6,8 @@ import logging.handlers
 import queue
 import sys
 import threading
+from collections.abc import Iterable
+from contextlib import suppress
 from typing import Literal, cast
 
 from ..config import ObservabilitySettings
@@ -15,7 +17,12 @@ from .circuit_breaker import SinkCircuitBreakerHandler
 from .filters import PluginLogFilter, RequestIdFilter, TraceContextFilter
 from .formatter import StructuredJsonFormatter
 from .held import HeldLogFilter
-from .queueing import DrainingQueueListener, OverflowPolicyQueueHandler, _LOG_QUEUE_TELEMETRY
+from .queueing import (
+    DrainingQueueListener,
+    OverflowPolicyQueueHandler,
+    ReentrantQueue,
+    _LOG_QUEUE_TELEMETRY,
+)
 
 _LOGGER = logging.getLogger("fastapiobserver.logging")
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
@@ -70,8 +77,8 @@ def _teardown_handlers_locked(suppress_errors: bool = True) -> None:
 
     errors: list[Exception] = []
 
-    # Stop admissions before inserting the sentinel: a late drop_oldest write
-    # could otherwise remove it and leave stop() waiting forever.
+    # Stop admissions before inserting the sentinel: nothing would write a record
+    # that is queued after it.
     root_logger = logging.getLogger()
     for handler in list(state._MANAGED_HANDLERS):
         root_logger.removeHandler(handler)
@@ -190,9 +197,7 @@ def setup_logging(
         )
         state._SINK_CIRCUIT_BREAKERS = sink_breakers
 
-        log_queue: queue.Queue[logging.LogRecord] = queue.Queue(
-            maxsize=settings.log_queue_max_size
-        )
+        log_queue = ReentrantQueue(settings.log_queue_max_size)
         _LOG_QUEUE_TELEMETRY.reset(
             log_queue=log_queue,
             queue_capacity=settings.log_queue_max_size,
@@ -289,8 +294,57 @@ def _ensure_fork_reinitialization_locked() -> None:
     if getattr(state, "_FORK_HOOK_REGISTERED", False):
         return
     if hasattr(os, "register_at_fork"):
-        os.register_at_fork(after_in_child=_restart_queue_listener_in_child)
+        os.register_at_fork(
+            before=_pause_queue_listener,
+            after_in_parent=_resume_queue_listener,
+            after_in_child=_restart_queue_listener_in_child,
+        )
     setattr(state, "_FORK_HOOK_REGISTERED", True)
+
+
+def _pause_queue_listener() -> None:
+    import fastapiobserver.logging.state as state
+
+    if state._QUEUE_LISTENER is not None:
+        state._QUEUE_LISTENER.pause_for_fork()
+
+
+def _resume_queue_listener() -> None:
+    import fastapiobserver.logging.state as state
+
+    if state._QUEUE_LISTENER is not None:
+        state._QUEUE_LISTENER.resume_after_fork()
+
+
+def _replace_stuck_streams(handlers: Iterable[logging.Handler]) -> None:
+    """Open the outputs' files again. The parent was writing to the streams at the fork, and
+    their locks stay taken in this child."""
+    import fastapiobserver.logging.state as state
+
+    for handler in handlers:
+        output = getattr(handler, "_delegate", handler)  # inside its circuit breaker
+        if isinstance(output, logging.StreamHandler):
+            stuck = output.stream
+            state._STUCK_STREAMS.append(stuck)  # to garbage collect it is to wait for its lock
+            with suppress(Exception):  # not a file
+                output.stream = open(
+                    stuck.fileno(), "w", encoding=stuck.encoding, errors=stuck.errors, closefd=False
+                )
+
+
+def _flush_before_multiprocessing_ends_the_child() -> None:
+    """A child of ``multiprocessing`` skips ``atexit`` and only runs finalizers of its own."""
+    import fastapiobserver.logging.state as state
+
+    util = sys.modules.get("multiprocessing.util")
+    if util is None or state._FLUSHES_BEFORE_MULTIPROCESSING_EXIT:
+        return
+    # The child first clears the finalizers it inherited and then calls what is registered
+    # here. The low priority puts this after the application's finalizers, which may log.
+    util.register_after_fork(
+        state, lambda _: util.Finalize(None, flush_logging, exitpriority=-1000)
+    )
+    state._FLUSHES_BEFORE_MULTIPROCESSING_EXIT = True
 
 
 def _restart_queue_listener_in_child() -> None:
@@ -299,10 +353,10 @@ def _restart_queue_listener_in_child() -> None:
     # No thread in the child can release a vanished parent's module locks.
     state._LOGGING_LOCK = threading.Lock()
     for module_name, attribute, factory in (
-        ("fastapiobserver.logging.volume", "_LOCK", threading.Lock),
+        ("fastapiobserver.logging.volume", "_LOCK", threading.RLock),
         # The parent's lines aren't the child's, and every worker would count them.
         ("fastapiobserver.logging.volume", "_BYTES_BY_ROUTE", dict),
-        ("fastapiobserver.request_context", "_CALLS_LOCK", threading.Lock),
+        ("fastapiobserver.request_context", "_CALLS_LOCK", threading.RLock),
         ("fastapiobserver.otel.settings", "_RUNTIME_LOCK", threading.RLock),
         ("fastapiobserver.plugins", "_LOCK", threading.RLock),
         ("fastapiobserver.sinks.registry", "_SINK_REGISTRY_LOCK", threading.RLock),
@@ -316,21 +370,24 @@ def _restart_queue_listener_in_child() -> None:
         # the fork, and no thread in the child will release it. So don't touch
         # the inherited queue, not even to drain it: its records are the
         # parent's to write. Give the child fresh locks and a fresh queue.
-        _LOG_QUEUE_TELEMETRY._lock = threading.Lock()
+        _LOG_QUEUE_TELEMETRY._lock = threading.RLock()
         for breaker in state._SINK_CIRCUIT_BREAKERS:
             breaker._lock = threading.Lock()
         queue_handler = listener.queue_handler
         old_queue = cast(queue.Queue[logging.LogRecord], queue_handler.queue)
-        new_queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=old_queue.maxsize)
+        new_queue = ReentrantQueue(old_queue.maxsize)
         _LOG_QUEUE_TELEMETRY.reset(
             log_queue=new_queue,
             queue_capacity=new_queue.maxsize,
             overflow_policy=_LOG_QUEUE_TELEMETRY._overflow_policy,
         )
         queue_handler.queue = new_queue
+        if listener.stuck_at_fork:
+            _replace_stuck_streams(listener.handlers)
         new_listener = DrainingQueueListener(queue_handler, *listener.handlers)
         state._QUEUE_LISTENER = new_listener
         new_listener.start()
+        _flush_before_multiprocessing_ends_the_child()
 
 
 def _wrap_sink_handlers(

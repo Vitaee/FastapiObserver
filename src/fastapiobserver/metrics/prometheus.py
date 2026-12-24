@@ -13,9 +13,10 @@ import sys
 import threading
 from contextlib import contextmanager, suppress
 from glob import glob
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Awaitable, Callable, Iterable, Iterator
 
 from fastapi import FastAPI
+from anyio import CapacityLimiter, to_thread
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
@@ -285,17 +286,24 @@ class PrometheusMetricsBackend:
         cls = PrometheusMetricsBackend
         with cls._LOCK:
             if cls._REQUEST_COUNT is None:
-                cls._REQUEST_COUNT = prometheus_client.Counter(
-                    "http_requests_total",
-                    "Total count of HTTP requests",
-                    _HTTP_LABELS,
-                )
-                cls._REQUEST_LATENCY = prometheus_client.Histogram(
-                    "http_request_duration_seconds",
-                    "HTTP request latency",
-                    _HTTP_LABELS,
-                    buckets=latency_buckets_seconds or _DEFAULT_LATENCY_BUCKETS,
-                )
+                try:
+                    cls._REQUEST_LATENCY = prometheus_client.Histogram(
+                        "http_request_duration_seconds",
+                        "HTTP request latency",
+                        _HTTP_LABELS,
+                        buckets=latency_buckets_seconds or _DEFAULT_LATENCY_BUCKETS,
+                    )
+                    cls._REQUEST_COUNT = prometheus_client.Counter(
+                        "http_requests_total",
+                        "Total count of HTTP requests",
+                        _HTTP_LABELS,
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(
+                        "Another library or your app already registered http_requests_total or "
+                        "http_request_duration_seconds with prometheus_client. Remove that "
+                        "one, or turn these metrics off with OBS_METRICS_ENABLED=false."
+                    ) from exc
                 for name, metric in LIBRARY_METRICS.items():
                     cls._LIBRARY_METRICS[name] = _create_library_metric(name, metric)
                 add_listener(cls._add_to_library_metric)
@@ -359,17 +367,20 @@ def _registry_to_scrape(by_name: bool) -> Any:
     return registry
 
 
-def _metrics_endpoint(accept: str | None) -> Callable[[Request], Response]:
+def _metrics_endpoint(accept: str | None) -> Callable[[Request], Awaitable[Response]]:
     """Serve the metrics the way ``prometheus_client``'s own apps do.
 
-    A plain function, so Starlette runs it in its thread pool: rendering takes
-    tens to hundreds of milliseconds on large apps and must not block the event
-    loop, which ``make_asgi_app`` does. A pinned *accept* overrides negotiation.
+    Rendering takes tens to hundreds of milliseconds on large apps and must not block
+    the event loop, which ``make_asgi_app`` does. It gets a thread of its own, because
+    the shared thread pool may be exhausted, which the metrics are there to show.
+    A pinned *accept* overrides negotiation.
     """
     _import_prometheus_client()
     from prometheus_client.exposition import choose_encoder, gzip_accepted
 
-    def metrics(request: Request) -> Response:
+    own_thread = CapacityLimiter(1)
+
+    def render(request: Request) -> Response:
         encoder, content_type = choose_encoder(accept or request.headers.get("accept", ""))
         names = request.query_params.getlist("name[]")
         registry = _registry_to_scrape(by_name=bool(names))
@@ -379,6 +390,9 @@ def _metrics_endpoint(accept: str | None) -> Callable[[Request], Response]:
             body = gzip.compress(body)
             headers["Content-Encoding"] = "gzip"
         return Response(body, headers=headers)
+
+    async def metrics(request: Request) -> Response:
+        return await to_thread.run_sync(render, request, limiter=own_thread)
 
     return metrics
 

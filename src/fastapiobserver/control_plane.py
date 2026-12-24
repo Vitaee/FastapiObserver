@@ -83,7 +83,8 @@ def mount_control_plane(
 
     policy = trusted_proxy_policy or TrustedProxyPolicy.from_env()
 
-    def authorize(
+    # Async, like the endpoints, so it answers when the thread pool is exhausted.
+    async def authorize(
         request: Request,
         authorization: Annotated[str | None, Header()] = None,
     ) -> None:
@@ -153,6 +154,10 @@ def mount_control_plane(
 
     app.include_router(router)
     mounted_paths.add(normalized_path)
+
+
+def mounted_control_paths(app: FastAPI) -> set[str]:
+    return _MOUNTED_CONTROL_PATHS.get(app, set())
 
 
 def _is_trusted_caller(request: Request, policy: TrustedProxyPolicy) -> bool:

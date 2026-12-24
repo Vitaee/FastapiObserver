@@ -129,6 +129,16 @@ def test_request_id_of_a_local_proxy_is_accepted_when_uvicorn_hides_the_proxy(
     assert (response.json()["request_id"] == "from-nginx") is accepted
 
 
+def test_a_proxy_on_a_unix_socket_is_local() -> None:
+    resolver = _IpResolver(TrustedProxyPolicy())
+    # What Uvicorn passes on for a Unix socket, and for TCP when the peer is already gone.
+    unix_socket: dict[str, object] = {"client": None, "server": ("/run/app.sock", None)}
+    unknown_peer: dict[str, object] = {"client": None, "server": ("10.0.0.1", 8000)}
+
+    assert resolver.resolve(unix_socket, []) == (None, True)
+    assert resolver.resolve(unknown_peer, []) == (None, False)
+
+
 @pytest.mark.parametrize("honor_forwarded_headers", [False, True])
 def test_trusting_forwarded_headers_is_warned_about_at_startup(
     caplog: pytest.LogCaptureFixture, honor_forwarded_headers: bool
