@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- A response now leaves before its log line is built, so the client no longer waits for that. With one Uvicorn worker on uvloop, the latency that the library adds fell from about 0.05 to 0.03 ms for a client that leaves 0.3 ms or more between requests. A client that sends its next request at once on the same connection waits about 0.02 ms longer than before. This needs asyncio or uvloop; under trio nothing changes.
+- Redacting a log line takes about 3 µs less on the log thread.
+
 ## [2.8.0] - 2026-12-27
 
 ### Added

@@ -253,11 +253,20 @@ class _Redactor:
         self, data: Mapping[Any, Any], *, is_headers: bool = False, depth: int = 0
     ) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        allowed = self.event_keys if depth == 0 else None
+        names_decide = is_headers or allowed is not None
         for key, value in data.items():
+            if (
+                not names_decide
+                and type(value) in _SCALAR_TYPES
+                and type(key) is str
+                and not self.sensitive_fields[key]
+            ):
+                out[key] = value  # most fields of a log line, without the calls below
+                continue
             name = _as_text(key)
-            if depth == 0 and self.event_keys is not None:
-                if _normalize_key(name) not in self.event_keys:
-                    continue
+            if allowed is not None and _normalize_key(name) not in allowed:
+                continue
             redacted = self._redact_named(name, value, is_headers=is_headers, depth=depth + 1)
             if redacted is not _DROP:
                 out[name] = redacted
@@ -265,15 +274,14 @@ class _Redactor:
 
     def _redact_named(self, name: str, value: Any, *, is_headers: bool, depth: int) -> Any:
         """*value* as its *name* requires it, or ``_DROP`` to leave out both."""
-        normalized_name = _normalize_key(name)
         if is_headers and self.header_allowlist is not None:
-            if normalized_name not in self.header_allowlist:
+            if _normalize_key(name) not in self.header_allowlist:
                 return _DROP
         if self.sensitive_fields[name] or (is_headers and self.sensitive_headers[name]):
             return _redact_value(value, self.policy)
         if type(value) in _SCALAR_TYPES:
             return value
-        return self.redact(value, is_headers=normalized_name == "headers", depth=depth)
+        return self.redact(value, is_headers=_normalize_key(name) == "headers", depth=depth)
 
     def _redact_item(self, item: Any, *, is_headers: bool, depth: int) -> Any:
         """An item of a sequence. It can be a name and a value, as in ``headers.items()``."""
