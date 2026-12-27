@@ -269,8 +269,9 @@ def test_a_line_logged_close_to_the_recursion_limit_is_still_written() -> None:
     with pytest.raises(RecursionError):
         recurse()
     assert flush_logging()
-    assert collector.payloads
-    assert all(line["message"] == "too deep" for line in collector.payloads)
+    # A line that found no stack left in the queue handler is dropped, and reported as such.
+    messages = {line["message"] for line in collector.payloads}
+    assert messages - {"log_queue.dropped"} == {"too deep"}
 
 
 def test_held_lines_hold_the_values_that_they_were_logged_with() -> None:
