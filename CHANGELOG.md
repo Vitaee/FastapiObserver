@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-27
+
 ### Added
 - `db_engine` also takes a function that returns the engine or a list of them, for engines created in the app's lifespan: `install_observability(app, db_engine=lambda: app.state.db)`. It is called each time the app has started. Before, such an engine could not be passed without creating it earlier.
 
