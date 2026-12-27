@@ -6,6 +6,7 @@ import inspect
 import logging
 import sys
 import threading
+import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
@@ -58,6 +59,9 @@ class _Call:
     target: str | None = None  # hashed to tell calls apart, never logged
     label: str | None = None  # what warnings show
     status: int = 0
+    # Set if a database connection was out as the call started: what a warning says of it.
+    holding: dict[str, str | int] | None = None
+    started: float = 0.0
 
     def finish(self, error: BaseException | None = None) -> None:
         category = (
@@ -65,11 +69,14 @@ class _Call:
             if error is not None
             else ("http_5xx" if self.status >= 500 else "http_4xx" if self.status >= 400 else None)
         )
-        self.recorder.finish(
+        request = self.recorder.owner
+        finished = self.recorder.finish(
             error=category,
             statement=self.target,
             relationship=self.label[:200] if self.label else None,
         )
+        if finished and request is not None and self.holding is not None:
+            request.on_http_while_holding(self.holding, time.perf_counter() - self.started)
 
 
 def _http_target(request: Any) -> tuple[str, str | None, str | None]:
@@ -306,13 +313,15 @@ def _wrap_send(
         # made by other clients in a request hook.
         if state is None:
             return owner, None
-        state.on_http_start(label)
+        holding = state.on_http_start(label)
         _mark_current_span(state)
         return owner, _Call(
             CallHandle(state, "http", source=library.__name__),
             library,
             target=target,
             label=label,
+            holding=holding,
+            started=time.perf_counter(),
         )
 
     @wraps(original)

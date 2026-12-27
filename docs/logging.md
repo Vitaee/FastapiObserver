@@ -173,7 +173,7 @@ Two pools make requests wait without using CPU:
 - AnyIO's thread pool runs sync (`def`) endpoints and dependencies (40 threads by default).
 - SQLAlchemy's `QueuePool` hands out at most `pool_size + max_overflow` connections.
 
-`fastapi-observer` checks both at request entry, tags affected requests in `event.diagnostics`, and emits a rate-limited warning (at most once per minute per pool):
+`fastapi-observer` checks both as each request starts and ends, tags affected requests in `event.diagnostics`, and warns at most once a minute per pool. A full connection pool is reported again within that minute if other code now holds most of its connections, since the first warning named someone else:
 
 ```json
 {"level": "WARNING", "logger": "fastapiobserver.pools", "message": "threadpool.saturated", "event": {"busy": 40, "limit": 40, "waiting": 12}}
@@ -183,11 +183,11 @@ Two pools make requests wait without using CPU:
 `holders` says who has the connections at that moment, since the request that finds
 the pool full is rarely the one that filled it:
 
-- There is one entry per route and line of code, the longest held first, and at most 10. `connections` counts the entry's connections, and `longest_held_ms` is the age of its oldest.
+- There is one entry per route and line of code, the longest held first, and at most 10: those with the most connections. `connections` counts the entry's connections, and `longest_held_ms` is the age of its oldest.
 - `code.*` is the application line that took the connection. With an ORM session that is its first query, not where the session was made.
 - `route` is missing for code outside a request, such as the job above, and for a connection taken before routing, as in a middleware, until the route is known.
 - A request that has already been answered is still listed while it holds a connection, such as a sync endpoint that runs on after a timeout.
-- Connections that are still being opened, or were taken before `install_observability()`, are only in `checked_out`.
+- Connections that are still being opened, or were taken before the library knew the engine, are only in `checked_out`.
 
 To see how full they are before that happens, use the [pool metrics](advanced.md#thread-and-connection-pools).
 

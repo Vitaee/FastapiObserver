@@ -3,10 +3,11 @@
 Two pools make requests wait without using CPU: AnyIO's thread pool, which runs
 sync endpoints and dependencies, and SQLAlchemy connection pools. Neither AnyIO
 nor SQLAlchemy has a hook for how long one call waited, so this reports when a
-pool is full: a warning at most once a minute per pool, checked as each request
-starts, and gauges of how full it is. Requests still start when every thread and
-connection is stuck, so a deadlock is reported too. The warning about a full
-connection pool says who holds its connections.
+pool is full: a rate-limited warning, checked as each request starts and ends, and
+gauges of how full it is. Requests still start when every thread and connection is
+stuck, so a deadlock is reported too. In a burst they can all start before the pool
+fills, and then only their ends show it. The warning about a full connection pool
+says who holds its connections, and is repeated once other code holds most.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ _WARN_INTERVAL_SECONDS = 60.0
 
 _thread_limiter: Any = None  # AnyIO's default limiter, captured on the event loop
 _db_pools: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()  # engine: label
-_last_warned: dict[str, float] = {}
+_last_warned: dict[tuple[Any, ...], float] = {}
 
 
 def watch_thread_pool() -> None:
@@ -65,14 +66,18 @@ def db_pool_usage() -> list[tuple[str, int, float]]:
 
 
 def check_pools() -> None:
-    """Warn about full pools. Called as each request starts."""
+    """Warn about full pools. Called as each request starts and as it ends."""
+    state = get_request_state()
+    # What the start of this request counted, its end doesn't count again.
+    counted = frozenset(state.observed_diagnostics or ()) if state is not None else frozenset()
     limiter = _thread_limiter
     # Cheap test first; statistics() copies the borrower list.
     if limiter is not None and limiter.borrowed_tokens >= limiter.total_tokens:
         busy, thread_limit, waiting = thread_pool_usage() or (0, 0, 0)
         if waiting:
             usage: dict[str, Any] = {"busy": busy, "limit": thread_limit, "waiting": waiting}
-            report_metric("threadpool.saturated")
+            if "threadpool.saturated" not in counted:
+                report_metric("threadpool.saturated")
             _tag_request("threadpool.saturated", usage)
             if _claim_warning("threadpool"):
                 _warn("threadpool.saturated", usage)
@@ -81,10 +86,11 @@ def check_pools() -> None:
         checked_out, limit = pool.checkedout(), _db_pool_limit(pool)
         if checked_out >= limit:
             usage = {"checked_out": checked_out, "limit": limit}
-            report_metric("db.pool_exhausted", label)
+            if "db.pool_exhausted" not in counted:
+                report_metric("db.pool_exhausted", label)
             _tag_request("db.pool_exhausted", usage)
-            if _claim_warning(label):
-                holders = connection_holders(pool)
+            holders = connection_holders(pool)
+            if _claim_warning(label, *_main_holder(holders)):
                 _warn("db.pool_exhausted", {"engine": label, **usage, "holders": holders})
 
 
@@ -95,7 +101,7 @@ def _db_pool_limit(pool: Any) -> float:
 
 
 def _tag_request(diagnostic: str, usage: dict[str, Any]) -> None:
-    """Note on the starting request, and its span, that it met a full pool. Unlike the
+    """Note on the current request, and its span, that it met a full pool. Unlike the
     warning, every such request gets this, and it has no URLs, labels or credentials."""
     state = get_request_state()
     if state is not None:
@@ -103,12 +109,19 @@ def _tag_request(diagnostic: str, usage: dict[str, Any]) -> None:
         state.record_diagnostic_fact(diagnostic)
 
 
-def _claim_warning(pool: str) -> bool:
-    """Claim the warning about *pool* for the next minute. False if it is taken."""
+def _main_holder(holders: list[dict[str, str | int]]) -> tuple[Any, ...]:
+    """The route and line of code with the most connections. A pool can fill up harmlessly,
+    and seconds later because of other code, which the first warning doesn't name."""
+    main = max(holders, key=lambda holder: holder["connections"], default={})
+    return tuple(main.get(key) for key in ("route", "code.file.path", "code.line.number"))
+
+
+def _claim_warning(*subject: Any) -> bool:
+    """Claim the warning about *subject* for the next minute. False if it is taken."""
     now = time.monotonic()
-    if now - _last_warned.get(pool, -math.inf) < _WARN_INTERVAL_SECONDS:
+    if now - _last_warned.get(subject, -math.inf) < _WARN_INTERVAL_SECONDS:
         return False
-    _last_warned[pool] = now
+    _last_warned[subject] = now
     return True
 
 
