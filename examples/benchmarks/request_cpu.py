@@ -149,6 +149,7 @@ async def cpu_us_per_request(app: FastAPI, requests: int) -> tuple[float, float]
     process_start, thread_start = time.process_time(), time.thread_time()
     for _ in range(requests):
         await app(dict(SCOPE), receive, send)
+        await asyncio.sleep(0)  # as in a server, where the event loop runs between requests
     thread_used = time.thread_time() - thread_start
     flush_logging()  # Includes a record already dequeued but still being formatted.
     process_used = time.process_time() - process_start

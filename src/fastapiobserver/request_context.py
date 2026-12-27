@@ -655,12 +655,15 @@ async def call_server(function: Callable[..., Awaitable[Any]], *args: Any) -> An
     then starts the next requests of the connection in a copy of the context they were made
     in. With this request's user in there, that would be the user of those requests too.
     """
-    request = [variable.get() for variable in _REQUEST_VARS]
-    clear_request_context()
+    request = [
+        (variable, value) for variable in _REQUEST_VARS if (value := variable.get()) is not None
+    ]
+    for variable, _ in request:
+        variable.set(None)
     try:
         return await function(*args)
     finally:
-        for variable, value in zip(_REQUEST_VARS, request):
+        for variable, value in request:
             if variable.get() is None:  # else a wrapper around the app has set it in there
                 variable.set(value)
 

@@ -89,6 +89,68 @@ def test_http_metrics_finish_before_background_work(monkeypatch, caplog) -> None
     assert records[0].event["stream_duration_ms"] == 0
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_response_leaves_before_its_log_line_is_built(monkeypatch, caplog, cancelled) -> None:
+    lines_at_write = []
+
+    def app(clock, metrics):
+        async def serve(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+            request = asyncio.current_task()
+
+            def server_writes():  # as uvloop does once the task pauses
+                lines_at_write.append(len(caplog.records))
+                clock[0] = 9.0
+                if cancelled:
+                    request.cancel()
+
+            asyncio.get_running_loop().call_soon(server_writes)
+
+        return serve
+
+    _, records = _run(app, monkeypatch, caplog)
+
+    assert lines_at_write == [0]
+    assert [r.message for r in records] == ["request.completed"]
+    assert records[0].event["app_duration_ms"] == 0  # what ran meanwhile isn't the app's time
+
+
+def test_request_without_a_log_line_does_not_pause(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(request_logging, "will_write_request_log", lambda *_: False)
+    done = []
+
+    def app(clock, metrics):
+        async def serve(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+            request = asyncio.current_task()
+            asyncio.get_running_loop().call_soon(lambda: done.append(request.done()))
+
+        return serve
+
+    _run(app, monkeypatch, caplog)
+
+    assert done == [True]
+
+
+def test_request_completes_without_an_asyncio_loop(caplog) -> None:
+    """As under trio, which rejects asyncio's pauses."""
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def send(message):
+        pass
+
+    middleware = RequestLoggingMiddleware(app, ObservabilitySettings())
+    with caplog.at_level(logging.INFO, logger="fastapiobserver.middleware"):
+        with pytest.raises(StopIteration):  # it ran to its end without a pause
+            middleware({"type": "http", "method": "GET", "path": "/"}, send, send).send(None)
+    assert [r.message for r in caplog.records] == ["request.completed"]
+
+
 def test_late_metric_hook_runs_at_response_completion_with_backend_disabled(monkeypatch):
     clock = [1.0]
     monkeypatch.setattr(request_logging, "time", SimpleNamespace(perf_counter=lambda: clock[0]))

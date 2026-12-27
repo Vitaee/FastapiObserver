@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from contextvars import Context, copy_context
@@ -135,6 +136,7 @@ class _Exchange:
     response_started: float | None = None
     first_body: float | None = None
     response_finished: float | None = None
+    app_finished: float | None = None  # None until the app returned, or if it failed
     response_bytes: int = 0
     disconnected_at: float | None = None
     cancelled: bool = False
@@ -269,6 +271,11 @@ class RequestLoggingMiddleware:
             exchange.cancelled = True
             self._settle(exchange, 499)
             raise
+        else:
+            if exchange.response_finished is not None:
+                exchange.app_finished = time.perf_counter()
+                if will_write_request_log(logging.INFO, exchange.state):
+                    await _let_response_leave()
         finally:
             check_pools()
             if exchange.context is None:
@@ -392,7 +399,7 @@ class RequestLoggingMiddleware:
             exchange.error = exchange.traceback = exchange.context = None
 
     def _finalize_request(self, exchange: _Exchange) -> None:
-        app_finished = time.perf_counter()
+        app_finished = exchange.app_finished or time.perf_counter()
         start, state = exchange.start, exchange.state
         disconnected_at, finished_at = exchange.disconnected_at, exchange.finished_at
         if exchange.response_started is None and exchange.error is None:
@@ -704,6 +711,19 @@ def _finish_all(unanswered: list[tuple[RequestLoggingMiddleware, _Exchange]]) ->
     while unanswered:
         middleware, exchange = unanswered.pop(0)
         middleware._finish(exchange)
+
+
+async def _let_response_leave() -> None:
+    """Let the event loop send a finished response before its log line is built.
+
+    uvloop sends what was written once the current task pauses. Without this, the client
+    waits for the log line too. Without a line to build, the pause costs more than it saves.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:  # trio, which allows no bare pause
+        return
+    await asyncio.sleep(0)
 
 
 def _is_last_body(message: Message) -> bool:
