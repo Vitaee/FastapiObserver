@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-27
+
 ### Added
 - The `db.pool_exhausted` warning lists who holds the pool's connections in `holders`: the route, the line of code that took them, how many, and for how long the oldest has been out. Code outside a request, such as a job, is listed too, and so is a request that was already answered but still holds a connection. This costs about 1.5 µs each time a connection is taken from the pool.
 

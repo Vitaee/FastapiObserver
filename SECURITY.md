@@ -20,8 +20,8 @@ Security fixes go into the latest minor release. Upgrade to the newest `fastapi-
 
 | Version | Supported |
 |---|---|
-| 2.6.x | Yes |
-| 2.5.x and earlier | No |
+| 2.7.x | Yes |
+| 2.6.x and earlier | No |
 
 ## Reporting a vulnerability
 
