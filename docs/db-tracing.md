@@ -13,6 +13,21 @@ outbound HTTP calls without requiring OpenTelemetry:
 - `http` counts clients registered with `instrument_httpx_client()` or `instrument_requests_session()` independently of tracing; see [outbound HTTP diagnostics](opentelemetry.md#outbound-http-diagnostics).
 - Engines passed as `db_engine` are also watched for pool saturation (`db.pool_exhausted`), with the routes and lines of code that hold the connections; see [full thread and database pools](logging.md#full-thread-and-database-pools).
 
+### An engine created in the lifespan
+
+`install_observability()` runs before the app starts, so an engine that the lifespan creates doesn't exist yet. Pass a function that returns it. It is called each time the app has started:
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.db = create_async_engine("postgresql+asyncpg://...")
+    yield
+    await app.state.db.dispose()
+
+app = FastAPI(lifespan=lifespan)
+install_observability(app, db_engine=lambda: app.state.db)
+```
+
 ### SQL execution detail
 
 `db.count` and `db.ms` count successful executions. `db.sqlalchemy` also counts
@@ -62,7 +77,7 @@ connection checkout time (`db.sqlalchemy.conn_held_ms`) is at least `10 × db.ms
 (or the connection remains checked out at request end), `fastapi-observer`:
 1. Appends `"db.connection_held_during_http"` to the request's `event.diagnostics` list.
 2. Increments `fastapiobserver_db_connection_held_during_http_total{route}`.
-3. Emits a rate-limited `db.connection_held_during_http` warning once per `(method, route, target)` with the HTTP `target` (method and host) and the application line that made the call.
+3. Emits a rate-limited `db.connection_held_during_http` warning once per `(method, route, target)` with the HTTP `target` (method and host) of the longest such call in the request and the application line that made it.
 
 ### Connections held idle (`db.connection_held_idle`)
 
@@ -102,7 +117,7 @@ install_observability(
     app,
     settings,
     otel_settings=OTelSettings(enabled=True),
-    db_engine=engine,               # Single engine or list: [write_engine, read_engine]
+    db_engine=engine,               # An engine, a list, or a function that returns either
     db_commenter_enabled=True,      # Set False to keep SQL spans without SQL comments
 )
 ```

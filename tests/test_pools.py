@@ -4,14 +4,16 @@ import asyncio
 import linecache
 import logging
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio.to_thread
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
 import httpx2
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import QueuePool
 
@@ -226,6 +228,152 @@ def test_a_full_pool_warning_names_who_holds_the_connections(
     assert connection_holders(engine.pool) == []
 
 
+def test_a_full_pool_is_reported_again_once_other_code_holds_most_of_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = _full_pool_engine(3)
+    app = FastAPI()
+    release = asyncio.Event()
+
+    @app.get("/feed")
+    async def feed() -> None:
+        with engine.connect():
+            await release.wait()
+
+    @app.get("/login")
+    async def login() -> None:
+        with engine.connect():
+            await release.wait()
+
+    @app.get("/ping")
+    async def ping() -> None:
+        pass
+
+    install_observability(app, metrics_enabled=False, db_engine=engine)
+
+    async def main() -> None:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            for paths in (
+                ("/feed", "/feed", "/login"),
+                ("/feed", "/login", "/login"),
+                ("/login", "/login", "/login"),  # the same main holder: no third warning
+            ):
+                release.clear()
+                holding = [asyncio.create_task(client.get(path)) for path in paths]
+                while engine.pool.checkedout() < len(paths):  # type: ignore[attr-defined]
+                    await asyncio.sleep(0.001)
+                await client.get("/ping")
+                release.set()
+                await asyncio.gather(*holding)
+
+    with caplog.at_level(logging.WARNING, logger="fastapiobserver.pools"):
+        asyncio.run(asyncio.wait_for(main(), 10))
+
+    reported = [
+        {holder["route"]: holder["connections"] for holder in warning.event["holders"]}  # type: ignore[attr-defined]
+        for warning in _warnings(caplog, "db.pool_exhausted")
+    ]
+    assert reported == [{"/feed": 2, "/login": 1}, {"/feed": 1, "/login": 2}]
+
+
+def test_a_burst_that_started_before_the_pool_filled_is_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = create_engine(
+        "sqlite://", poolclass=QueuePool, pool_size=2, max_overflow=0, pool_timeout=0.01
+    )
+    app = FastAPI()
+    release = asyncio.Event()
+    all_started = asyncio.Barrier(3)
+
+    @app.post("/login")
+    async def login() -> None:
+        await all_started.wait()
+        with engine.connect():  # the third gets no connection
+            await release.wait()
+
+    install_observability(app, configure_logging=False, metrics_enabled=True, db_engine=engine)
+    counted = _counted("fastapiobserver_db_pool_exhausted_total", engine="sqlite://")
+
+    async def main() -> None:
+        transport = httpx2.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            logins = [asyncio.create_task(client.post("/login")) for _ in range(3)]
+            await asyncio.wait(logins, return_when=asyncio.FIRST_COMPLETED)
+            release.set()
+            await asyncio.gather(*logins)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(asyncio.wait_for(main(), 10))
+
+    [warning] = _warnings(caplog, "db.pool_exhausted")
+    [holder] = warning.event["holders"]  # type: ignore[attr-defined]
+    assert (holder["route"], holder["connections"]) == ("/login", 2)
+    [failed] = _warnings(caplog, "request.failed")
+    assert failed.event["diagnostics"] == ["db.pool_exhausted"]  # type: ignore[attr-defined]
+    assert _counted("fastapiobserver_db_pool_exhausted_total", engine="sqlite://") - counted == 1
+
+
+def test_a_websocket_session_that_ends_while_the_pool_is_full_is_tagged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = _full_pool_engine(1)
+    app = FastAPI()
+
+    @app.websocket("/ws")
+    async def session(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.receive_text()
+
+    install_observability(app, configure_logging=False, metrics_enabled=False, db_engine=engine)
+    with caplog.at_level(logging.INFO), TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            held = engine.connect()  # the pool fills after the session started
+            websocket.send_text("done")
+        held.close()  # the session has ended
+
+    [closed] = _warnings(caplog, "websocket.closed")
+    assert closed.event["diagnostics"] == ["db.pool_exhausted"]  # type: ignore[attr-defined]
+
+
+def test_an_engine_created_at_startup_is_watched_every_time_the_app_starts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.db = _full_pool_engine(1)
+        yield
+        app.state.db.dispose()
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.get("/orders")
+    async def orders() -> None:
+        with app.state.db.connect() as connection:
+            connection.execute(text("SELECT 1"))
+
+    @app.get("/ping")
+    async def ping() -> None:
+        pass
+
+    install_observability(
+        app, configure_logging=False, metrics_enabled=False, db_engine=lambda: app.state.db
+    )
+    with caplog.at_level(logging.INFO):
+        for _ in range(2):
+            with TestClient(app) as client:
+                client.get("/orders")
+                with app.state.db.connect():
+                    client.get("/ping")
+
+    events = [line.event for line in _warnings(caplog, "request.completed")]  # type: ignore[attr-defined]
+    assert [event.get("db", {}).get("count") for event in events] == [1, None, 1, None]
+    assert [event.get("diagnostics") for event in events] == [
+        None, ["db.pool_exhausted"], None, ["db.pool_exhausted"],
+    ]
+
+
 def test_connections_that_finished_requests_never_returned_are_named_oldest_first() -> None:
     engine = _full_pool_engine(11)
     app = FastAPI()
@@ -247,6 +395,24 @@ def test_connections_that_finished_requests_never_returned_are_named_oldest_firs
     for connection in never_closed:
         connection.close()
     assert connection_holders(engine.pool) == []
+
+
+def test_the_code_with_most_connections_is_named_however_many_others_hold_some() -> None:
+    engine = _full_pool_engine(15)
+    app = FastAPI()
+    kept = []
+    for number in range(12):
+        app.add_api_route(f"/{number}", lambda: kept.append(engine.connect()))
+    install_observability(app, metrics_enabled=False, db_engine=engine)
+    client = TestClient(app)
+    for number in (*range(12), 11, 11, 11):  # the latest to start holds the most
+        client.get(f"/{number}")
+
+    holders = connection_holders(engine.pool)
+    assert [holder["route"] for holder in holders] == [*(f"/{n}" for n in range(9)), "/11"]
+    assert holders[-1]["connections"] == 4
+    for connection in kept:
+        connection.close()
 
 
 def test_a_detached_connection_no_longer_counts_as_held() -> None:

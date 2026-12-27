@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `db_engine` also takes a function that returns the engine or a list of them, for engines created in the app's lifespan: `install_observability(app, db_engine=lambda: app.state.db)`. It is called each time the app has started. Before, such an engine could not be passed without creating it earlier.
+
+### Fixed
+- A burst of requests that fills a pool is now reported. Pools were only checked as a request started, so when all of them started before the pool filled, as in a login rush, requests could fail waiting for a connection with no warning, tag or count. Pools are now also checked as each request ends, which covers the thread pool too. A request that finds a pool full at both moments counts once.
+- A `db.pool_exhausted` warning no longer hides the next one when other code is to blame. The limit of one warning a minute counted per pool, so after a harmless moment in which one route filled the pool, another route could fill it seconds later and make requests fail without being named. The warning is now written again as soon as another route or line of code holds most of the connections. While a pool of 15 is full, this costs about 9 µs for each check.
+- `holders` in that warning always includes the code with the most connections. With more than ten places holding some, only the ten oldest were listed, so one that had just taken most of the pool could be missing.
+- `db.connection_held_during_http` names the longest HTTP call made while the connection was held. It named the first one, such as a quick cache lookup before a slow API call.
+- Routes that the app adds as it starts are now checked for duplicates and shadowing, and left out of metrics and traces if they are hidden. Routes were read before the app's own startup ran.
+
 ## [2.7.0] - 2026-12-27
 
 ### Added

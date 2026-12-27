@@ -88,7 +88,7 @@ sequenceDiagram
   participant P as /metrics
 
   C->>M: HTTP request
-  M->>M: Pool check, warns once a minute if a pool is full
+  M->>M: Pool check, with a rate-limited warning if a pool is full
   M->>M: Client IP and request ID, trusted only from known proxies
   M->>M: Request state in a ContextVar, seen by sync code in the thread pool too
   M->>A: Call the app
@@ -98,6 +98,7 @@ sequenceDiagram
   M-->>C: Response with an X-Request-ID header
   M->>P: Count and response duration, labelled by route template
   A-->>M: Application returns, raises or is cancelled (including background work)
+  M->>M: Pool check again, since a burst can start before the pool fills
   alt unhandled exception
     M->>L: Held records, then request.failed at ERROR with error.fingerprint
   else cancelled

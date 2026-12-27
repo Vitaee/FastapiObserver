@@ -5,7 +5,7 @@ import os
 import re
 import weakref
 import typing
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -63,6 +63,7 @@ class ObservabilityRuntimeState:
     configure_logging: bool = True
     excluded_urls: frozenset[str] = frozenset()
     lifespan_running: bool = False
+    connect_databases: Callable[[], None] | None = None  # once the app has started
     reported_route_issues: set[tuple[str, str, str, tuple[str, ...]]] = field(
         default_factory=set
     )
@@ -80,7 +81,7 @@ def install_observability(
     otel_logs_settings: OTelLogsSettings | None = None,
     otel_metrics_settings: OTelMetricsSettings | None = None,
     runtime_control_settings: RuntimeControlSettings | None = None,
-    db_engine: Any | Sequence[Any] | None = None,
+    db_engine: Any | Sequence[Any] | Callable[[], Any] | None = None,
     db_commenter_enabled: bool = True,
     db_commenter_options: dict[str, bool] | None = None,
 ) -> None:
@@ -91,6 +92,10 @@ def install_observability(
     Request diagnostics propagate through that pipeline with correlation fields
     attached. The application owns output redaction and logging shutdown;
     ``otel_logs_settings`` and the library's logging controls are not applied.
+
+    ``db_engine`` takes a SQLAlchemy engine or a list of them. For engines created in
+    the app's lifespan, pass a function that returns them, such as
+    ``lambda: app.state.db``. It is called each time the app has started.
     """
     if _get_runtime_state(app) is not None:
         # A second run would replace logging and metrics but keep the first
@@ -154,7 +159,7 @@ def install_observability(
             exclude_natively(app, build_excluded_urls_csv(settings), trusted_proxy_policy)
 
     # --- 5. Database pools, tracing + SQLCommenter ---
-    if db_engine is not None:
+    def connect_databases(db_engine: Any | Sequence[Any]) -> None:
         engines = _as_engine_list(db_engine)
         for engine in engines:
             sync_engine = getattr(engine, "sync_engine", engine)
@@ -162,6 +167,11 @@ def install_observability(
             count_queries(sync_engine)
         if otel_settings and otel_settings.enabled:
             _setup_database_tracing(engines, db_commenter_enabled, db_commenter_options)
+
+    if callable(db_engine):
+        app.state._observability_state.connect_databases = lambda: connect_databases(db_engine())
+    elif db_engine is not None:
+        connect_databases(db_engine)
 
     # --- 6. Middleware & Security Setup ---
     _setup_request_middleware(
@@ -388,7 +398,7 @@ def _setup_metrics_backend(
 
 
 def _as_engine_list(db_engine: Any | Sequence[Any]) -> list[Any]:
-    if isinstance(db_engine, (str, bytes, bytearray)):
+    if db_engine is None or isinstance(db_engine, (str, bytes, bytearray)):
         raise TypeError(
             f"db_engine must be an SQLAlchemy Engine or sequence of Engines, "
             f"not {type(db_engine).__name__}"
@@ -527,8 +537,6 @@ async def observability_lifespan(app: FastAPI) -> typing.AsyncGenerator[typing.A
     watchdog = None
     if state:
         state.lifespan_running = True
-        _auto_discover_excluded_routes(app, state.settings)
-        check_routes(app, state.reported_route_issues)
         watch_thread_pool()
         watch_gc()
         if state.settings.loop_block_threshold_ms:
@@ -561,12 +569,25 @@ def _register_observability_lifespan(app: FastAPI) -> None:
                 # If the user also enters observability_lifespan in their own
                 # lifespan, that inner one does nothing.
                 async with original_lifespan(app_inst) as state:
+                    _finish_installation(app_inst)
                     yield state
             else:
+                _finish_installation(app_inst)
                 yield {}
 
     app.router.lifespan_context = auto_observability_lifespan
     _REGISTERED_APPS.add(app)
+
+
+def _finish_installation(app: FastAPI) -> None:
+    """Do what waits for the app's own startup, which can add routes and create engines."""
+    state = _get_runtime_state(app)
+    if state is None:
+        return
+    _auto_discover_excluded_routes(app, state.settings)
+    check_routes(app, state.reported_route_issues)
+    if state.connect_databases is not None:
+        state.connect_databases()
 
 
 def _teardown_observability(app: FastAPI) -> None:

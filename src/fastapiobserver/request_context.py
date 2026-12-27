@@ -203,7 +203,8 @@ class RequestState:
     http_targets: dict[str, int] = field(default_factory=dict)
     validation_errors: list[dict[str, str]] | None = None
     active_db_connections: int = 0
-    conn_held_during_http: dict[str, str | int] | None = None
+    # The longest outbound HTTP call made with a connection out: seconds, target and origin.
+    conn_held_during_http: tuple[float, dict[str, str | int]] | None = None
     gc_seconds_at_start: float = field(default_factory=gc_seconds)  # read as it starts
     gc_pause_seconds: float | None = None
     observed_diagnostics: set[str] | None = None
@@ -361,24 +362,20 @@ class RequestState:
                 if math.isfinite(total * 1000):
                     self.sql.conn_held_seconds = total
 
-    def on_http_start(self, target: str | None) -> None:
-        if self.active_db_connections <= 0 or self.conn_held_during_http is not None:
-            return
+    def on_http_start(self, target: str | None) -> dict[str, str | int] | None:
+        """The call's target and origin if a database connection is out, else None."""
+        if self.active_db_connections <= 0:
+            return None
+        call = {"target": target[:200] if target else "<unknown>", **(_app_code_location() or {})}
+        self.on_http_while_holding(call, 0.0)  # it may never end
+        return call
+
+    def on_http_while_holding(self, call: dict[str, str | int], seconds: float) -> None:
+        """Keep the longest call, as that one kept the connection out of the pool."""
         with _CALLS_LOCK:
-            if (
-                self.closed
-                or self.active_db_connections <= 0
-                or self.conn_held_during_http is not None
-            ):
-                return
-            self.conn_held_during_http = {
-                "target": target[:200] if target else "<unknown>"
-            }
-        origin = _app_code_location()
-        if origin:
-            with _CALLS_LOCK:
-                if not self.closed and self.conn_held_during_http is not None:
-                    self.conn_held_during_http.update(origin)
+            longest = self.conn_held_during_http
+            if not self.closed and (longest is None or seconds > longest[0]):
+                self.conn_held_during_http = seconds, call
 
     def check_held_connection(self) -> tuple[str, dict[str, str | int]] | None:
         """The diagnostic for connections this request kept out of the pool unused.
@@ -401,7 +398,7 @@ class RequestState:
             if self.conn_held_during_http is not None and (
                 long_hold or self.active_db_connections > 0
             ):
-                name, details = "db.connection_held_during_http", self.conn_held_during_http
+                name, details = "db.connection_held_during_http", self.conn_held_during_http[1]
             elif long_hold and held - db_seconds >= _IDLE_CONNECTION_SECONDS:
                 name = "db.connection_held_idle"
                 details = {"conn_held_ms": round(held * 1000), "db_ms": round(db_seconds * 1000)}

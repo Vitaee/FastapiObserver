@@ -356,6 +356,42 @@ def test_db_connection_held_during_http_warns_and_tracks_conn_held_ms(
     assert held_metric("/bad/{item_id}") - before_bad == 2
 
 
+def test_a_held_connection_is_blamed_on_the_longest_http_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import time
+    import httpx
+    from sqlalchemy import create_engine, text
+
+    from fastapiobserver import instrument_httpx_client
+
+    engine = create_engine("sqlite://")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.05 if request.url.host == "slow.test" else 0)
+        return httpx.Response(200)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(answer), timeout=2.0)
+    instrument_httpx_client(http_client)
+    app = FastAPI()
+
+    @app.get("/ask")
+    def ask() -> None:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+            for host in ("cache.test", "slow.test", "audit.test"):
+                http_client.get(f"https://{host}/")
+
+    install_observability(app, configure_logging=False, metrics_enabled=False, db_engine=engine)
+    with http_client, caplog.at_level(logging.WARNING, logger="fastapiobserver.middleware"):
+        TestClient(app).get("/ask")
+    engine.dispose()
+
+    [warning] = [r for r in caplog.records if r.message == "db.connection_held_during_http"]
+    assert warning.event["target"] == "GET slow.test"  # type: ignore[attr-defined]
+    assert warning.event["code.function.name"].endswith("ask")  # type: ignore[attr-defined]
+
+
 def test_after_disconnect_calls_and_request_diagnostics(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,

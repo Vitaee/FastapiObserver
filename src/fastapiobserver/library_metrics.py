@@ -47,11 +47,11 @@ LIBRARY_METRICS: dict[str, Metric] = {
         ("route",),
     ),
     "db.pool_exhausted": Metric(
-        "Requests that started while a SQLAlchemy pool had no free connection.",
+        "Requests that started or ended while a SQLAlchemy pool had no free connection.",
         ("engine",),
     ),
     "threadpool.saturated": Metric(
-        "Requests that started while every thread was busy and calls were waiting."
+        "Requests that started or ended while every thread was busy and calls were waiting."
     ),
     "gc.pause": Metric("Requests that garbage collection paused for 100 ms or longer in total."),
     "event_loop.blocked": Metric(

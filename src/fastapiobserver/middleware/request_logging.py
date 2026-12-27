@@ -270,6 +270,7 @@ class RequestLoggingMiddleware:
             self._settle(exchange, 499)
             raise
         finally:
+            check_pools()
             if exchange.context is None:
                 self._finish(exchange)
 
@@ -512,6 +513,7 @@ class RequestLoggingMiddleware:
                 session.close_code = 1006
             raise
         finally:
+            check_pools()
             try:
                 self._finalize_session(session)
             finally:

@@ -146,7 +146,8 @@ def _checkin(dbapi_conn: Any, connection_record: Any) -> None:
 
 def connection_holders(pool: Any) -> list[dict[str, str | int]]:
     """Who holds *pool*'s connections: an entry per route and line of code that took
-    some, with how many and for how long, the longest held first."""
+    some, with how many and for how long, the longest held first. If there are too many,
+    those with the most connections are kept, since they fill the pool."""
     now = time.perf_counter()
     # list() first: other threads check connections out and in meanwhile.
     held = [checkout for checkout in list(_checkouts.values()) if checkout.pool is pool]
@@ -160,7 +161,9 @@ def connection_holders(pool: Any) -> list[dict[str, str | int]]:
             "longest_held_ms": round((now - checkout.started) * 1000),
         })
         entry["connections"] += 1
-    return list(holders.values())[:_MAX_REPORTED_HOLDERS]
+    by_connections = sorted(holders, key=lambda key: holders[key]["connections"], reverse=True)
+    kept = set(by_connections[:_MAX_REPORTED_HOLDERS])
+    return [entry for key, entry in holders.items() if key in kept]
 
 
 _QUERY_HOOKS = (("before_cursor_execute", _before), ("after_cursor_execute", _after),

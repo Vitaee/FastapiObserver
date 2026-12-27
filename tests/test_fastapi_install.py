@@ -6,6 +6,7 @@ import json
 import sys
 
 import typing
+from contextlib import asynccontextmanager
 from typing import Any
 import logging
 
@@ -281,6 +282,35 @@ def test_install_observability_forbids_string_db_engine() -> None:
             db_engine="sqlite:///:memory:", 
             otel_settings=fastapi_module.OTelSettings(enabled=True)
         )
+
+
+def test_routes_that_the_app_adds_as_it_starts_are_checked_too(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> typing.AsyncIterator[None]:
+        app.add_api_route("/internal", lambda: None, include_in_schema=False)
+        app.add_api_route("/orders", lambda: None)
+        app.add_api_route("/orders", lambda: None)
+        yield
+
+    app = FastAPI(lifespan=lifespan)
+    install_observability(app, configure_logging=False, metrics_enabled=False)
+    run_lifespan(app)
+
+    assert "/internal" in app.state._observability_state.excluded_urls
+    assert [r.message for r in caplog.records if r.message.startswith("route.")] == [
+        "route.duplicate"
+    ]
+
+
+def test_a_db_engine_function_that_returns_nothing_fails_at_startup() -> None:
+    app = FastAPI()
+    fastapi_module.install_observability(
+        app, configure_logging=False, metrics_enabled=False, db_engine=lambda: None
+    )
+    with pytest.raises(TypeError, match="not NoneType"), TestClient(app):
+        pass
 
 
 def test_auto_discover_catches_and_logs_otel_exclusion_errors(

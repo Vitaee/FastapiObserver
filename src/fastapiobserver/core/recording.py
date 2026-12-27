@@ -82,14 +82,19 @@ class CallHandle:
         self._lock = threading.Lock()
         self._finished = False
 
+    @property
+    def owner(self) -> RequestState | None:
+        """The request that made the call, unless it is over or another process's."""
+        token = self._owner() if self._owner is not None else None
+        return token.get() if token is not None else None
+
     def finish(
         self, *, error: str | None = None, statement: str | None = None,
         relationship: str | None = None,
     ) -> bool:
         # Check before locking: an inherited lock may belong to a vanished
         # parent thread. A parent-process call cannot complete in the child.
-        token = self._owner() if self._owner is not None else None
-        owner = token.get() if token is not None else None
+        owner = self.owner
         if owner is None:
             return False
         with self._lock:
