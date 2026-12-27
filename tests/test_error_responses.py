@@ -229,7 +229,8 @@ async def _call_slow(app: FastAPI) -> list[Message]:
     }
     sent = await _call(app, scope)
     if "task" in scope["state"]:
-        await asyncio.wait({scope["state"]["task"]})
+        # Retrieve the late exception here so asyncio can't log it during another test.
+        await asyncio.gather(scope["state"]["task"], return_exceptions=True)
     return sent
 
 

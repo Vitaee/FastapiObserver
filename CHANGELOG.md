@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.6.2] - 2026-12-27
+
+**Security update.** With Uvicorn, a request could inherit another user's context and trace ID. All earlier versions are affected. Upgrade with `python -m pip install --upgrade "fastapi-observer>=2.6.2"` or update your lockfile, then redeploy all workers. The minimum `pydantic-settings` version is now 2.13.0.
+
+If your application uses `get_user_context()` to make access decisions, review those decisions against your authentication records. Check past logs for incorrect user attribution and exposed sensitive fields. Upgrading protects new requests and leaves historical logs unchanged.
+
 ### Fixed
 - Finished requests are freed at once. In 2.6.1 they stayed in memory until the next garbage collection, together with what the app kept on `request.state`. With 1 MB uploads there, a server used about 870 MB more, and 100 MB without the library.
 - Logging a database model no longer uses your app's session from another thread. After a commit, a model has to load its columns again for its `repr()`, and the log thread did that while the request went on. In a test with SQLite, some requests failed because of that. `event`, `user_context`, other `extra` fields that an output reads, and the text of an exception are now turned into plain values when you log them. Enrichers and `sanitize_payload` therefore get dicts, lists and text instead of your objects.
