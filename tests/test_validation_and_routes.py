@@ -16,6 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fastapiobserver import ObservabilitySettings, install_observability
 from fastapiobserver.middleware import validation as validation_module
+from tests.helpers import full_db_pools
 
 
 class _Line(BaseModel):
@@ -410,7 +411,7 @@ def test_after_disconnect_calls_and_request_diagnostics(
             ),
         ),
     )
-    monkeypatch.setattr(pools, "db_pool_usage", lambda: [("sqlite://", 5, 5)])
+    monkeypatch.setattr(pools, "_db_pools", full_db_pools("sqlite://"))
 
     async def slow_victim_app(scope: Any, receive: Any, send: Any) -> None:
         state = get_request_state()

@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -50,6 +51,12 @@ def capture_logs(
         extra_handlers=[collector, *extra],
     )
     return collector
+
+
+def full_db_pools(*labels: str) -> dict[Any, str]:
+    """For ``pools._db_pools``: an engine per label, with its 5 connections checked out."""
+    pool = SimpleNamespace(checkedout=lambda: 5, size=lambda: 5, _max_overflow=0)
+    return {type("Engine", (), {"pool": pool})(): label for label in labels}
 
 
 def run_lifespan(app: Any) -> None:

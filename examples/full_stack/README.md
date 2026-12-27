@@ -66,7 +66,7 @@ docker compose -f examples/full_stack/docker-compose.yml restart app-a
 | Scenario | Trigger | Signal | Fix to try |
 |---|---|---|---|
 | Blocked event loop | `GET /lab/block` calls synchronous `time.sleep` inside `async def` | `event_loop.blocked`, with the blocking stack | `GET /slow` awaits `asyncio.sleep`, leaving the worker responsive |
-| Exhausted database pool & idle hold | `GET /lab/db-pool` holds the only connection idle while another request arrives | `db.pool_exhausted` and `db.connection_held_idle` (`conn_held_ms`) | Release connections before unrelated I/O; size pools for actual concurrency |
+| Exhausted database pool & idle hold | `GET /lab/db-pool` holds the only connection idle while another request arrives | `db.pool_exhausted`, with the route and line in `holders`, and `db.connection_held_idle` (`conn_held_ms`) | Release connections before unrelated I/O; size pools for actual concurrency |
 | N+1 queries | `GET /lab/n-plus-one` fetches IDs, then reads each item separately | `db.n_plus_one`, with the file, line and function that ran the query; the request line has `event.db.count=11` | `GET /lab/batched` returns the same ten items in one query |
 | Slow SQL query | `GET /lab/slow-query` runs a `>= 1s` statement | `db.slow_query`, with `duration_ms`, `statement_fingerprint` and calling line | Index or rewrite the slow query |
 | DB held during HTTP | `GET /lab/db-during-http` awaits `GET /slow` while a connection is open | `db.connection_held_during_http`, with HTTP `target` and calling line | Fetch DB rows first, close the connection, then call HTTP |

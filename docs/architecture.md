@@ -182,7 +182,7 @@ flowchart TD
   which -- "threadpool.saturated" --> threads["Every AnyIO thread is busy<br/>and calls are waiting"]
   threads --> threadsfix["Find slow sync endpoints and<br/>dependencies, make them async,<br/>or raise the thread limit"]
 
-  which -- "db.pool_exhausted" --> pool["Every connection<br/>is checked out"]
+  which -- "db.pool_exhausted" --> pool["Every connection<br/>is checked out.<br/>event.holders shows by whom."]
   pool --> poolfix["Shorten how long sessions are held,<br/>or size pool_size and max_overflow"]
 
   which -- "threadpool.saturated and<br/>db.pool_exhausted together" --> deadlock["Deadlock: sync code holds<br/>connections while it waits for a thread"]

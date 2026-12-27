@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- The `db.pool_exhausted` warning lists who holds the pool's connections in `holders`: the route, the line of code that took them, how many, and for how long the oldest has been out. Code outside a request, such as a job, is listed too, and so is a request that was already answered but still holds a connection. This costs about 1.5 µs each time a connection is taken from the pool.
+
+### Fixed
+- A connection that your code detaches from its pool no longer counts as held by the request.
+
 ## [2.6.2] - 2026-12-27
 
 **Security update.** With Uvicorn, a request could inherit another user's context and trace ID. All earlier versions are affected. Upgrade with `python -m pip install --upgrade "fastapi-observer>=2.6.2"` or update your lockfile, then redeploy all workers. The minimum `pydantic-settings` version is now 2.13.0.

@@ -11,7 +11,7 @@ outbound HTTP calls without requiring OpenTelemetry:
 
 - `db` counts queries on engines passed as `db_engine` (both `Engine` and `AsyncEngine`). Other database clients (such as Redis) are counted from sampled OpenTelemetry spans when tracing is enabled.
 - `http` counts clients registered with `instrument_httpx_client()` or `instrument_requests_session()` independently of tracing; see [outbound HTTP diagnostics](opentelemetry.md#outbound-http-diagnostics).
-- Engines passed as `db_engine` are also watched for pool saturation (`db.pool_exhausted`); see [full thread and database pools](logging.md#full-thread-and-database-pools).
+- Engines passed as `db_engine` are also watched for pool saturation (`db.pool_exhausted`), with the routes and lines of code that hold the connections; see [full thread and database pools](logging.md#full-thread-and-database-pools).
 
 ### SQL execution detail
 

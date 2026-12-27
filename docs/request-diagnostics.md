@@ -36,7 +36,7 @@ log record:
 | `http.n_plus_one` | Outbound HTTP calls to the same method, host and path (with numeric, UUID and long hex path segments collapsed) ran `>= 10` times in the request. The warning names the method and host only, since a path can hold a secret |
 | `db.connection_held_during_http` | A SQLAlchemy connection stayed checked out across an outbound HTTP call and was held `>= 10 × db.ms` (or remained checked out at request end) |
 | `db.connection_held_idle` | Without an outbound HTTP call, SQLAlchemy connections were held `>= 10` times as long as the queries ran, failed ones included, and `>= 100 ms` longer |
-| `db.pool_exhausted` | Request started while a watched SQLAlchemy `QueuePool` was at full capacity |
+| `db.pool_exhausted` | Request started while a watched SQLAlchemy `QueuePool` was at full capacity. The warning lists [who holds the connections](logging.md#full-thread-and-database-pools) |
 | `threadpool.saturated` | Request started while AnyIO's worker thread pool had `0` free tokens and calls were waiting for one |
 | `event_loop.blocked` | The event-loop watchdog detected a stall while this request was in flight |
 | `gc.pause` | Garbage collection stopped the process for `>= 100 ms` in total while an HTTP request ran; the line also gets `gc_pause_ms` |

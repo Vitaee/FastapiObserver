@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from ..request_context import UNMATCHED_ROUTE, get_request_state, route_template
+from ..request_context import get_request_state
 
 # Label for lines written outside a request, such as startup and background work.
 NO_REQUEST = "<none>"
@@ -24,9 +24,7 @@ def start_counting() -> None:
 def current_route() -> str:
     """The route label for a record created now, read on the caller's thread."""
     request_state = get_request_state()
-    if request_state is None:
-        return NO_REQUEST
-    return request_state.resolved_route or route_template(request_state.scope) or UNMATCHED_ROUTE
+    return NO_REQUEST if request_state is None else request_state.route
 
 
 def count_log_bytes(record: logging.LogRecord, line: str) -> None:
