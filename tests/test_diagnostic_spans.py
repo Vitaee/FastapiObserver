@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from fastapiobserver import ObservabilitySettings, pools
 from fastapiobserver.middleware.request_logging import RequestLoggingMiddleware
 from fastapiobserver.request_context import RequestState, get_request_state, set_request_state
+from tests.helpers import full_db_pools
 
 
 @pytest.fixture
@@ -94,9 +95,9 @@ def test_pool_events_are_bounded_private_and_independent_of_log_rate_limit(traci
         borrowed_tokens=2, total_tokens=2,
         statistics=lambda: SimpleNamespace(borrowed_tokens=2, total_tokens=2, tasks_waiting=3),
     ))
-    monkeypatch.setattr(pools, "db_pool_usage", lambda: [
-        (f"postgresql://private:secret@host/db?token={n}", 5, 5) for n in range(100)
-    ])
+    monkeypatch.setattr(pools, "_db_pools", full_db_pools(*(
+        f"postgresql://private:secret@host/db?token={n}" for n in range(100)
+    )))
 
     async def app(scope, receive, send):
         for _ in range(5):

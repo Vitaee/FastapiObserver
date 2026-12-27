@@ -4,27 +4,54 @@ The request line's ``db`` totals and the ``db.n_plus_one`` warning then work
 without tracing, and see every request instead of only sampled ones. Queries
 other clients make, such as Redis or a driver used directly, are counted from
 their OpenTelemetry spans when tracing is on.
+
+The same events tell who holds a pool's connections, for the ``db.pool_exhausted``
+warning.
 """
 
 from __future__ import annotations
 
 import time
-import weakref
 from typing import Any
 from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 from .core.recording import CallHandle
-from .request_context import get_request_state
+from .request_context import (
+    UNMATCHED_ROUTE,
+    RequestState,
+    _app_code_location,
+    get_request_state,
+)
 
 # SQLAlchemy's instrumentation for OpenTelemetry; its spans would count twice.
 SQLALCHEMY_INSTRUMENTATION = "opentelemetry.instrumentation.sqlalchemy"
 _STARTED = "_fastapiobserver_call"
-_CHECKOUT = "_fastapiobserver_checkout"
 _RELATIONSHIP = "fastapiobserver_relationship"
 _QUERY_OBSERVERS: ContextVar[tuple[Callable[[Any], None], ...]] = ContextVar(
     "native_query_observers", default=(),
 )
+# A line with every holder of a large pool would be long, and the oldest matter most.
+_MAX_REPORTED_HOLDERS = 10
+
+
+@dataclass(slots=True, eq=False)
+class _Checkout:
+    """A connection that is out of its pool, and who took it."""
+
+    pool: Any
+    state: RequestState | None  # None outside a request
+    origin: dict[str, str | int]
+    started: float
+
+    def holder(self) -> dict[str, str | int]:
+        """The route and the application line that took the connection, if known."""
+        route = UNMATCHED_ROUTE if self.state is None else self.state.route
+        return self.origin if route == UNMATCHED_ROUTE else {"route": route, **self.origin}
+
+
+_checkouts: dict[Any, _Checkout] = {}  # by SQLAlchemy's connection record
 
 
 def _has_query_hooks(engine: Any) -> bool:
@@ -100,26 +127,47 @@ def _error(context: Any) -> None:
 
 def _checkout(dbapi_conn: Any, connection_record: Any, connection_proxy: Any) -> None:
     state = get_request_state()
+    _checkouts[connection_record] = _Checkout(
+        # Private, and missing it must not fail the app's checkout.
+        pool=getattr(connection_proxy, "_pool", None),
+        state=state,
+        origin=_app_code_location() or {},
+        started=time.perf_counter(),
+    )
     if state is not None:
-        info = getattr(connection_record, "info", None)
-        if isinstance(info, dict):
-            info[_CHECKOUT] = (weakref.ref(state), time.perf_counter())
         state.on_db_checkout()
 
 
 def _checkin(dbapi_conn: Any, connection_record: Any) -> None:
-    info = getattr(connection_record, "info", None)
-    checkout = info.pop(_CHECKOUT, None) if isinstance(info, dict) else None
-    if checkout is not None:
-        state_ref, started = checkout
-        state = state_ref()
-        if state is not None:
-            state.on_db_checkin(max(0.0, time.perf_counter() - started))
+    checkout = _checkouts.pop(connection_record, None)
+    if checkout is not None and checkout.state is not None:
+        checkout.state.on_db_checkin(time.perf_counter() - checkout.started)
+
+
+def connection_holders(pool: Any) -> list[dict[str, str | int]]:
+    """Who holds *pool*'s connections: an entry per route and line of code that took
+    some, with how many and for how long, the longest held first."""
+    now = time.perf_counter()
+    # list() first: other threads check connections out and in meanwhile.
+    held = [checkout for checkout in list(_checkouts.values()) if checkout.pool is pool]
+    held.sort(key=lambda checkout: checkout.started)
+    holders: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for checkout in held:
+        holder = checkout.holder()
+        entry = holders.setdefault(tuple(holder.items()), {
+            **holder,
+            "connections": 0,
+            "longest_held_ms": round((now - checkout.started) * 1000),
+        })
+        entry["connections"] += 1
+    return list(holders.values())[:_MAX_REPORTED_HOLDERS]
 
 
 _QUERY_HOOKS = (("before_cursor_execute", _before), ("after_cursor_execute", _after),
                 ("handle_error", _error))
-_POOL_HOOKS = (("checkout", _checkout), ("checkin", _checkin))
+# A detached connection has left its pool for good. SQLAlchemy also detaches those of async
+# sessions that were never closed, and then there is no checkin.
+_POOL_HOOKS = (("checkout", _checkout), ("checkin", _checkin), ("detach", _checkin))
 
 
-__all__ = ["SQLALCHEMY_INSTRUMENTATION", "count_queries"]
+__all__ = ["SQLALCHEMY_INSTRUMENTATION", "connection_holders", "count_queries"]

@@ -5,7 +5,8 @@ sync endpoints and dependencies, and SQLAlchemy connection pools. Neither AnyIO
 nor SQLAlchemy has a hook for how long one call waited, so this reports when a
 pool is full: a warning at most once a minute per pool, checked as each request
 starts, and gauges of how full it is. Requests still start when every thread and
-connection is stuck, so a deadlock is reported too.
+connection is stuck, so a deadlock is reported too. The warning about a full
+connection pool says who holds its connections.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import time
 import weakref
 from typing import Any
 
+from .db_queries import connection_holders
 from .library_metrics import report_metric
 from .request_context import get_request_state
 from .utils import db_url_for_log
@@ -67,22 +69,23 @@ def check_pools() -> None:
     limiter = _thread_limiter
     # Cheap test first; statistics() copies the borrower list.
     if limiter is not None and limiter.borrowed_tokens >= limiter.total_tokens:
-        busy, limit, waiting = thread_pool_usage() or (0, 0, 0)
+        busy, thread_limit, waiting = thread_pool_usage() or (0, 0, 0)
         if waiting:
+            usage: dict[str, Any] = {"busy": busy, "limit": thread_limit, "waiting": waiting}
             report_metric("threadpool.saturated")
-            _warn(
-                "threadpool.saturated",
-                "threadpool",
-                {"busy": busy, "limit": limit, "waiting": waiting},
-            )
-    for label, checked_out, limit in db_pool_usage():
+            _tag_request("threadpool.saturated", usage)
+            if _claim_warning("threadpool"):
+                _warn("threadpool.saturated", usage)
+    for engine, label in list(_db_pools.items()):
+        pool = engine.pool
+        checked_out, limit = pool.checkedout(), _db_pool_limit(pool)
         if checked_out >= limit:
+            usage = {"checked_out": checked_out, "limit": limit}
             report_metric("db.pool_exhausted", label)
-            _warn(
-                "db.pool_exhausted",
-                label,
-                {"engine": label, "checked_out": checked_out, "limit": limit},
-            )
+            _tag_request("db.pool_exhausted", usage)
+            if _claim_warning(label):
+                holders = connection_holders(pool)
+                _warn("db.pool_exhausted", {"engine": label, **usage, "holders": holders})
 
 
 def _db_pool_limit(pool: Any) -> float:
@@ -91,20 +94,25 @@ def _db_pool_limit(pool: Any) -> float:
     return math.inf if max_overflow < 0 else pool.size() + max_overflow
 
 
-def _warn(message: str, pool: str, event: dict[str, Any]) -> None:
+def _tag_request(diagnostic: str, usage: dict[str, Any]) -> None:
+    """Note on the starting request, and its span, that it met a full pool. Unlike the
+    warning, every such request gets this, and it has no URLs, labels or credentials."""
     state = get_request_state()
     if state is not None:
-        # URLs, labels and credentials stay out of span attributes. Per-request
-        # events are independent of process-wide warning rate limits.
-        keys = ("busy", "limit", "waiting") if message == "threadpool.saturated" else (
-            "checked_out", "limit"
-        )
-        state.add_diagnostic(message, {key: event[key] for key in keys})
-        state.record_diagnostic_fact(message)
+        state.add_diagnostic(diagnostic, usage)
+        state.record_diagnostic_fact(diagnostic)
+
+
+def _claim_warning(pool: str) -> bool:
+    """Claim the warning about *pool* for the next minute. False if it is taken."""
     now = time.monotonic()
     if now - _last_warned.get(pool, -math.inf) < _WARN_INTERVAL_SECONDS:
-        return
+        return False
     _last_warned[pool] = now
+    return True
+
+
+def _warn(message: str, event: dict[str, Any]) -> None:
     _LOGGER.warning(message, extra={"event": event, "_skip_enrichers": True})
 
 

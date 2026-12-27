@@ -177,8 +177,17 @@ Two pools make requests wait without using CPU:
 
 ```json
 {"level": "WARNING", "logger": "fastapiobserver.pools", "message": "threadpool.saturated", "event": {"busy": 40, "limit": 40, "waiting": 12}}
-{"level": "WARNING", "logger": "fastapiobserver.pools", "message": "db.pool_exhausted", "event": {"engine": "postgresql://app@db/orders", "checked_out": 15, "limit": 15}}
+{"level": "WARNING", "logger": "fastapiobserver.pools", "message": "db.pool_exhausted", "event": {"engine": "postgresql://app@db/orders", "checked_out": 15, "limit": 15, "holders": [{"route": "/reports/{report_id}", "code.file.path": "/app/reports.py", "code.line.number": 82, "code.function.name": "reports.build", "connections": 14, "longest_held_ms": 48210}, {"code.file.path": "/app/jobs.py", "code.line.number": 17, "code.function.name": "jobs.sync_prices", "connections": 1, "longest_held_ms": 950}]}}
 ```
+
+`holders` says who has the connections at that moment, since the request that finds
+the pool full is rarely the one that filled it:
+
+- There is one entry per route and line of code, the longest held first, and at most 10. `connections` counts the entry's connections, and `longest_held_ms` is the age of its oldest.
+- `code.*` is the application line that took the connection. With an ORM session that is its first query, not where the session was made.
+- `route` is missing for code outside a request, such as the job above, and for a connection taken before routing, as in a middleware, until the route is known.
+- A request that has already been answered is still listed while it holds a connection, such as a sync endpoint that runs on after a timeout.
+- Connections that are still being opened, or were taken before `install_observability()`, are only in `checked_out`.
 
 To see how full they are before that happens, use the [pool metrics](advanced.md#thread-and-connection-pools).
 

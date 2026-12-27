@@ -1,22 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import linecache
 import logging
 import threading
+from typing import Any
 
 import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx2
 import pytest
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import QueuePool
 
 from fastapiobserver import (
     ObservabilitySettings,
     RuntimeControlSettings,
     install_observability,
 )
-from fastapiobserver.db_queries import _checkout, count_queries
+from fastapiobserver.db_queries import _checkout, connection_holders, count_queries
 from fastapiobserver import pools
 
 prometheus_client = pytest.importorskip("prometheus_client")
@@ -141,6 +145,7 @@ def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> N
         **exhausted,
         "checked_out": 3,
         "limit": 3,
+        "holders": [],  # this pool is a stand-in without SQLAlchemy's events
     }
     # The two pools share a label, so they are one series.
     metrics = prometheus_client.generate_latest().decode()
@@ -152,6 +157,125 @@ def test_a_full_database_pool_is_reported(caplog: pytest.LogCaptureFixture) -> N
     # Found by name too, though there may have been no pool when /metrics was set up.
     by_name = client.get("/metrics", params={"name[]": "fastapiobserver_db_pool_limit"}).text
     assert f"fastapiobserver_db_pool_limit{{{label}}} 8.0" in by_name
+
+
+def _full_pool_engine(size: int) -> Engine:
+    return create_engine("sqlite://", poolclass=QueuePool, pool_size=size, max_overflow=0)
+
+
+def _pop_line(holder: dict[str, Any]) -> str:
+    """Remove the code location; return the source line it names."""
+    holder.pop("code.function.name")
+    path, line = holder.pop("code.file.path"), holder.pop("code.line.number")
+    return linecache.getline(path, line).strip()
+
+
+def test_a_full_pool_warning_names_who_holds_the_connections(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = _full_pool_engine(4)
+    app = FastAPI()
+    release = asyncio.Event()
+
+    @app.get("/reports/{report_id}")
+    async def report(report_id: int) -> None:
+        with engine.connect():
+            await release.wait()
+
+    @app.get("/export")
+    async def export() -> None:
+        with engine.connect():
+            await release.wait()
+
+    @app.get("/ping")
+    async def ping() -> None:
+        pass
+
+    install_observability(app, metrics_enabled=False, db_engine=engine)
+
+    async def main() -> None:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            with engine.connect():  # outside any request, as in a scheduled job
+                await asyncio.sleep(0.05)
+                holding = []
+                for path in ("/export", "/reports/1", "/reports/2"):
+                    holding.append(asyncio.create_task(client.get(path)))
+                    await asyncio.sleep(0.02)
+                await client.get("/ping")
+                release.set()
+                await asyncio.gather(*holding)
+
+    with caplog.at_level(logging.WARNING, logger="fastapiobserver.pools"):
+        asyncio.run(main())
+
+    [warning] = _warnings(caplog, "db.pool_exhausted")
+    holders = warning.event["holders"]  # type: ignore[attr-defined]
+    assert [_pop_line(holder) for holder in holders] == [
+        "with engine.connect():  # outside any request, as in a scheduled job",
+        "with engine.connect():",
+        "with engine.connect():",
+    ]
+    held_ms = [holder.pop("longest_held_ms") for holder in holders]
+    assert held_ms == sorted(held_ms, reverse=True) and held_ms[0] >= 100 and held_ms[-1] >= 30
+    assert holders == [
+        {"connections": 1},
+        {"route": "/export", "connections": 1},
+        {"route": "/reports/{report_id}", "connections": 2},
+    ]
+    assert connection_holders(engine.pool) == []
+
+
+def test_connections_that_finished_requests_never_returned_are_named_oldest_first() -> None:
+    engine = _full_pool_engine(11)
+    app = FastAPI()
+    never_closed = []
+
+    def leak() -> None:
+        never_closed.append(engine.connect())
+
+    for number in range(11):
+        app.get(f"/leak/{number}")(leak)
+    install_observability(app, metrics_enabled=False, db_engine=engine)
+    client = TestClient(app)
+    for number in range(11):
+        client.get(f"/leak/{number}")
+
+    holders = connection_holders(engine.pool)
+
+    assert [holder["route"] for holder in holders] == [f"/leak/{n}" for n in range(10)]
+    for connection in never_closed:
+        connection.close()
+    assert connection_holders(engine.pool) == []
+
+
+def test_a_detached_connection_no_longer_counts_as_held() -> None:
+    engine, other = _full_pool_engine(1), _full_pool_engine(1)
+    count_queries(engine)
+    count_queries(other)
+    with engine.connect() as connection, other.connect():
+        assert len(connection_holders(engine.pool)) == 1  # not the other engine's
+        connection.detach()
+        assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+        assert connection_holders(engine.pool) == []
+
+
+def test_an_async_connection_is_placed_where_the_application_awaited_it() -> None:
+    pytest.importorskip("aiosqlite")
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=AsyncAdaptedQueuePool)
+    count_queries(engine.sync_engine)
+
+    async def main() -> list[dict[str, Any]]:
+        async with engine.connect():
+            holders = connection_holders(engine.sync_engine.pool)
+        await engine.dispose()
+        return holders
+
+    [holder] = asyncio.run(main())
+    assert _pop_line(holder) == "async with engine.connect():"
 
 
 def test_threadpool_gauges_wait_for_an_app_to_start(monkeypatch: pytest.MonkeyPatch) -> None:

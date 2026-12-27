@@ -212,6 +212,11 @@ class RequestState:
     _diagnostics: set[str] | None = field(default=None, repr=False)
     _call_owner_token: CallOwner | None = field(default=None, repr=False)
 
+    @property
+    def route(self) -> str:
+        """The request's route label. Known after the request has ended too."""
+        return self.resolved_route or route_template(self.scope) or UNMATCHED_ROUTE
+
     def _call_owner(self, source: str | None = None, kind: str | None = None) -> CallOwner | None:
         with _CALLS_LOCK:
             if self.closed:
